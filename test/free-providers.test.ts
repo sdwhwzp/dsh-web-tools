@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AnysearchProvider, BingProvider, DdgProvider, DdgLiteProvider, KeenableProvider, parseHtmlSearch, parseMcpSources } from "../src/host/providers/free-search.ts";
+import { AnysearchProvider, BingProvider, DdgProvider, DdgLiteProvider, parseHtmlSearch, parseMcpSources } from "../src/host/providers/free-search.ts";
+import { KeenableProvider } from "../src/host/providers/keenable.ts";
 import { ExaProvider } from "../src/host/providers/exa.ts";
 import { TavilyProvider } from "../src/host/providers/tavily.ts";
 import { PerplexityProvider, DeepSeekOfficialProvider } from "../src/host/providers/answer-search.ts";

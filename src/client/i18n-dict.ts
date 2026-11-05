@@ -401,6 +401,7 @@ export const zhDict: Record<string, string> = {
   dashTavily: "Tavily 控制台",
   dashFirecrawl: "Firecrawl 控制台",
   dashJina: "Jina AI 控制台",
+  dashKeenable: "Keenable 控制台",
   dashYou: "You.com 控制台",
   // --- Credential / test connection copy ---
   confirmDelete: "确认删除?",
@@ -893,6 +894,7 @@ export const enDict: Record<string, string> = {
   dashTavily: "Tavily dashboard",
   dashFirecrawl: "Firecrawl dashboard",
   dashJina: "Jina AI dashboard",
+  dashKeenable: "Keenable dashboard",
   dashYou: "You.com dashboard",
   // --- Credential / test connection copy ---
   confirmDelete: "Delete this key?",

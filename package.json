@@ -1,7 +1,8 @@
 {
   "name": "dsh-web-tools",
-  "version": "0.4.0-dev.7-dsh.20261028.1",
+  "version": "0.4.0-dev.7-dsh.20261104.1",
   "description": "Unified free and API web search for DeepSeek Harness, with account-aware routing, platform search and page extraction",
+  "icon": "assets/logo-icon.png",
   "author": "A3Boy",
   "license": "MIT",
   "type": "module",

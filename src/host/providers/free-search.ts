@@ -122,25 +122,11 @@ export async function searchExaAnonymous(query: string, limit: number, signal?: 
   return { sources: parseMcpSources(mcpText(result), limit) };
 }
 
-/** Keenable accepts a key for REST search or anonymous MCP requests. */
-export const KeenableProvider: ProviderAdapter = {
-  name: "keenable", label: "Keenable", description: "Web search with optional API key", credSuffix: "KEENABLE",
-  authentication: "optional", fetchCapable: false, needsBaseUrl: false,
-  async search(query, maxResults, key, _base, context) {
-    const { signal, hints } = resolveContext(context);
-    const args = { query, ...(hints?.freshness?.after ? { published_after: hints.freshness.after } : {}) };
-    if (!key) {
-      const result = await searchMcp("https://api.keenable.ai/mcp", "search_web_pages", args, signal);
-      return { sources: parseMcpSources(mcpText(result), maxResults ?? 8) };
-    }
-    const data = record(await searchJson("https://api.keenable.ai/v1/search", {
-      method: "POST", signal, headers: { "content-type": "application/json", "x-api-key": key },
-      body: JSON.stringify({ ...args, mode: "realtime" }),
-    }));
-    return { sources: normalizeSources(records(data.results).map((r) => ({ url: string(r.url), title: string(r.title), snippet: string(r.snippet) || string(r.description), publishedAt: string(r.published_at) || undefined })), maxResults ?? 8) };
-  },
-  fetch: unsupportedFetch,
-};
+export async function searchKeenableAnonymous(query: string, limit: number, hints?: SearchHints, signal?: AbortSignal) {
+  const args = { query, ...(hints?.freshness?.after ? { published_after: hints.freshness.after } : {}) };
+  const result = await searchMcp("https://api.keenable.ai/mcp", "search_web_pages", args, signal);
+  return { sources: parseMcpSources(mcpText(result), limit) };
+}
 
 /** Enforce explicit domain restrictions even when the remote engine ignores them. */
 export function filterSourceDomains(sources: Source[], hints?: Readonly<SearchHints>): Source[] {

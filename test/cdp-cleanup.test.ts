@@ -1,13 +1,28 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import test from "node:test";
 import { WebSocketServer, WebSocket } from "ws";
 import { CdpClient } from "../src/host/browser/cdp/client.ts";
 import { CdpPage } from "../src/host/browser/cdp/page.ts";
 import { NavigationTimeoutError, SelectorTimeoutError } from "../src/host/browser/cdp/errors.ts";
 
-test("Phase 2: 1. connect timeout removes listeners and closes socket", async () => {
-  const client = new CdpClient("ws://10.255.255.1:12345"); // unreachable
+test("Phase 2: 1. connect timeout removes listeners and closes socket", async (context) => {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(async () => {
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    for (const socket of sockets) socket.destroy();
+    await closed;
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = new CdpClient(`ws://127.0.0.1:${address.port}`);
+  context.after(() => client.close());
   await assert.rejects(
     async () => client.connect(50),
     /timeout/i,

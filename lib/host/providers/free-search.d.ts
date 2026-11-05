@@ -23,8 +23,9 @@ export declare function parseMcpSources(text: string, limit: number): Source[];
 export declare function searchExaAnonymous(query: string, limit: number, signal?: AbortSignal): Promise<{
     sources: Source[];
 }>;
-/** Keenable accepts a key for REST search or anonymous MCP requests. */
-export declare const KeenableProvider: ProviderAdapter;
+export declare function searchKeenableAnonymous(query: string, limit: number, hints?: SearchHints, signal?: AbortSignal): Promise<{
+    sources: Source[];
+}>;
 /** Enforce explicit domain restrictions even when the remote engine ignores them. */
 export declare function filterSourceDomains(sources: Source[], hints?: Readonly<SearchHints>): Source[];
 export {};

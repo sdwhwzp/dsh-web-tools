@@ -642,7 +642,9 @@ test("XHS auth: valid cookie names still require a usable live page", async () =
 
   try {
     assert.equal(await sm.verifyAuthenticationForOperation("xiaohongshu", undefined, "interactive"), false);
-    assert.equal(liveCalls, 1);
+    // One settle retry is allowed (a cold launch can answer the first probe
+    // before its page has settled); an unusable live page still fails both.
+    assert.equal(liveCalls, 2);
     assert.equal(profileStore.loadMetadata("xiaohongshu")?.sessionEstablished, false);
   } finally {
     await sm.dispose();
@@ -862,10 +864,11 @@ test("stopping a pending manual login waits for its operation to finish", async 
 test("remote login reopens one capability, confines input, and closes without deleting the profile", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-remote-lifecycle-"));
   const fakeProc = createFakeProcessManager();
+  let loginPageUrl = "https://x.com/i/flow/login";
   class RemoteCdp extends FakeCdpClient {
     override async send<T = unknown>(method: string, params = {}, sessionId?: string, signal?: AbortSignal): Promise<T> {
       if (method === "Storage.getCookies") return { cookies: [] } as T;
-      if (method === "Target.getTargetInfo") return { targetInfo: { url: "https://x.com/i/flow/login" } } as T;
+      if (method === "Target.getTargetInfo") return { targetInfo: { url: loginPageUrl } } as T;
       if (method === "Page.captureScreenshot") return { data: "dGVzdA==" } as T;
       return super.send<T>(method, params, sessionId, signal);
     }
@@ -891,7 +894,14 @@ test("remote login reopens one capability, confines input, and closes without de
     await assert.rejects(runtime.createPage("x"), /Complete the remote/);
     await runtime.closeRemoteLogin("x", "wrong-id");
     assert.equal((await runtime.status("x")).loginPending, true);
-    await runtime.closeRemoteLogin("x", first.id);
+    loginPageUrl = "about:blank";
+    await assert.rejects(runtime.remoteLoginInput("x", first.id, { type: "key", key: "Tab" }), /left the selected platform/);
+    assert.equal((await runtime.remoteLoginFrame("x", first.id)).state, "failed");
+    loginPageUrl = "https://x.com/i/flow/login";
+    const [retry, reopened] = await Promise.all([runtime.startRemoteLogin("x"), runtime.startRemoteLogin("x")]);
+    assert.notEqual(retry.id, first.id);
+    assert.equal(reopened.id, retry.id);
+    await runtime.closeRemoteLogin("x", retry.id);
     assert.equal((await runtime.status("x")).loginPending, false);
     assert.equal(fakeProc.activeProcesses.length, 0);
     assert.ok(fs.existsSync(new ProfileStore(tmpDir).getProfileDir("x")));

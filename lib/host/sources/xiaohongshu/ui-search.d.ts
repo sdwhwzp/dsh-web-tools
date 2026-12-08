@@ -18,4 +18,4 @@ export declare function findVisibleXhsSearchControl(): "#search-input-in-feeds" 
  * @param signal Cancellation for browser operations and readiness polling.
  * @returns Authentication, control availability, or submitted search readiness and its page URL.
  */
-export declare function navigateXhsSearchViaUi(page: CdpPageLease, query: string, signal?: AbortSignal): Promise<XhsSearchNavigationOutcome>;
+export declare function navigateXhsSearchViaUi(page: CdpPageLease, query: string, signal?: AbortSignal, sort?: string): Promise<XhsSearchNavigationOutcome>;

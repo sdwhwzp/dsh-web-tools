@@ -11,14 +11,17 @@
 import z from "@deepseek-ai/schemastery";
 import type { WebToolsContext } from "./context-types.ts";
 import type { QuotaSnapshot } from "./quota.ts";
+import type { KeenableUsageBucket } from "./providers/keenable-usage.ts";
 import type { StoredProviderOptions } from "../shared/provider-options.ts";
-import type { SearchRoutingPolicy } from "../shared/api-types.ts";
+import type { SearchRoutingPolicy, RetrievalStrategy } from "../shared/api-types.ts";
 import type { SearchAccessMode } from "../shared/search-policy.ts";
 import { type BrowserSettings } from "./browser/remote-login.ts";
 import type { CustomProviderConfig } from "../shared/custom-provider-types.ts";
 import type { OutboundAuthorization } from "./provider-transport.ts";
 /** Persistent search routing policy id (shared with the client card). */
 export type ToolSearchRoutingPolicy = SearchRoutingPolicy;
+/** Persistent retrieval strategy id (shared with the client card). */
+export type ToolRetrievalStrategy = RetrievalStrategy;
 /** Settings namespace for this plugin. */
 export declare const SETTINGS_NS = "dsh-web-tools";
 /** Default provider when nothing is configured. Changed from tavily to exa
@@ -38,6 +41,7 @@ export declare const DEFAULT_SETTINGS: {
     cacheMaxEntries: number;
     publicPlatformLanguage: "zh" | "en";
     enabled: boolean;
+    webReadEnabled: boolean;
     defaultProvider: string;
     providerAttemptTimeoutMs: number;
     fallbackOrder: string[];
@@ -46,7 +50,10 @@ export declare const DEFAULT_SETTINGS: {
     platformEnabled: Record<string, boolean>;
     providerOptions: StoredProviderOptions;
     braveQuotaCache: Record<string, QuotaSnapshot>;
+    keenableUsageCache: Record<string, KeenableUsageBucket>;
     searchRoutingPolicy: ToolSearchRoutingPolicy;
+    retrievalStrategy: ToolRetrievalStrategy;
+    sessionKeepAliveHours: number;
     customProviders: CustomProviderConfig[];
     /** Operator-granted outbound destinations for internal gateways / private IPs. */
     outboundAuthorizations: OutboundAuthorization[];
@@ -67,6 +74,8 @@ export interface WebToolsSettings extends BrowserSettings {
     cacheMaxEntries: number;
     publicPlatformLanguage: "zh" | "en";
     enabled: boolean;
+    /** Enable the focused page reading (web_read) tool. */
+    webReadEnabled?: boolean;
     defaultProvider: string;
     providerAttemptTimeoutMs: number;
     fallbackOrder: string[];
@@ -76,8 +85,14 @@ export interface WebToolsSettings extends BrowserSettings {
     providerOptions: StoredProviderOptions;
     /** Brave per-key quota snapshots captured from search response headers. */
     braveQuotaCache: Record<string, QuotaSnapshot>;
+    /** Keenable per-key, per-month credit ledger (from per-call `usage` objects). */
+    keenableUsageCache: Record<string, KeenableUsageBucket>;
     /** Search routing policy (see shared api-types). */
     searchRoutingPolicy: ToolSearchRoutingPolicy;
+    /** Cross-provider retrieval strategy (see shared api-types). */
+    retrievalStrategy: ToolRetrievalStrategy;
+    /** Hours between platform session keep-alive visits (0 = disabled). */
+    sessionKeepAliveHours: number;
     /** Operator-defined custom search sources (Issue #9). */
     customProviders: CustomProviderConfig[];
     /** Operator-granted outbound destinations for internal gateways / private IPs. */

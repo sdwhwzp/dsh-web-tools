@@ -13,6 +13,11 @@ export class SearchCache {
   private readonly now: () => number;
   constructor(now: () => number = Date.now) { this.now = now; }
 
+  /** Invalidate completed results after source or credential edits. */
+  clear(): void {
+    this.entries.clear();
+  }
+
   /** Read a still-valid result, promoting it to the most recently used entry. */
   get(key: string, ttlSeconds: number): SearchOutcome | undefined {
     if (ttlSeconds <= 0) { this.entries.clear(); return undefined; }

@@ -6,9 +6,10 @@ import { BraveProvider, braveQuota } from "./brave.ts";
 import { ExaProvider } from "./exa.ts";
 import { FirecrawlProvider } from "./firecrawl.ts";
 import { JinaProvider, jinaQuota } from "./jina.ts";
-import { KeenableProvider } from "./keenable.ts";
+import { KeenableProvider, keenableQuota } from "./keenable.ts";
 import { ParallelProvider } from "./parallel.ts";
 import { SearxngProvider } from "./searxng.ts";
+import { SerperProvider } from "./serper.ts";
 import { TavilyProvider } from "./tavily.ts";
 import { YouProvider, youQuota } from "./you.ts";
 import { BingProvider, DdgProvider, DdgLiteProvider, AnysearchProvider } from "./free-search.ts";
@@ -31,7 +32,7 @@ export const PROVIDERS: Record<string, ProviderWithQuota> = {
   ddg: DdgProvider,
   "ddg-lite": DdgLiteProvider,
   anysearch: AnysearchProvider,
-  keenable: KeenableProvider,
+  keenable: { ...KeenableProvider, quota: (key, base, signal) => keenableQuota(key, base, signal) },
   perplexity: PerplexityProvider,
   "deepseek-official": DeepSeekOfficialProvider,
   tavily: { ...TavilyProvider, quota: (key, _base, signal) => tavilyQuota(key, signal) },
@@ -41,6 +42,7 @@ export const PROVIDERS: Record<string, ProviderWithQuota> = {
   brave: { ...BraveProvider, quota: (key, _base, signal) => braveQuota(key, _base, signal) },
   you: { ...YouProvider, quota: (key, _base, signal) => youQuota(key, signal) },
   jina: { ...JinaProvider, quota: (key, _base, signal) => jinaQuota(key, signal) },
+  serper: SerperProvider,
   searxng: SearxngProvider,
 };
 
@@ -60,6 +62,7 @@ export const PROVIDER_LIST: ProviderWithQuota[] = [
   BraveProvider,
   YouProvider,
   JinaProvider,
+  SerperProvider,
   SearxngProvider,
 ];
 

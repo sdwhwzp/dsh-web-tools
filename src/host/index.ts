@@ -20,16 +20,23 @@ import type { VersionCheckView } from "../shared/api-types.ts";
 import { buildPool, selectIndex, markUsed, markUnhealthy, resetHealth } from "./pool.ts";
 import { credRefOf, getProvider, PROVIDER_LIST, quotaOf } from "./providers/index.ts";
 import { seedBraveQuota, setBraveQuotaPersist } from "./providers/brave.ts";
+import {
+  seedKeenableUsageCache,
+  setKeenableUsagePersist,
+  type KeenableUsageBucket,
+} from "./providers/keenable-usage.ts";
 import { createQuotaPersistScheduler } from "./quota-persist.ts";
 import type { ProviderError } from "./providers/types.ts";
 import { searchAuthentication } from "./providers/types.ts";
 import type { QuotaSnapshot } from "./quota.ts";
 import { mergePoolQuota } from "./quota.ts";
-import { fetchWithProxy, proxyStatus, proxyFromEnv, proxyFromSystem, getProxyDispatcher } from "./fetch-proxy.ts";
+import { fetchWithProxy, proxyStatus, proxyFromEnv, proxyFromSystem, getProxyDispatcher, shouldBypassProxy } from "./fetch-proxy.ts";
 import { installSearchModeRuntime, SearchModeRuntime, createSearchModeMessages } from "./search-mode-runtime.ts";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { createProviderHealthStore } from "./provider-health.ts";
-import { transact, setGlobalOutboundAuthorizations, isLocalOrPrivateHost, resolvesToPrivateIp, TransportError, type OutboundAuthorization } from "./provider-transport.ts";
+import { createCachedFetchProvider } from "./cached-web.ts";
+import { cacheIsBypassed, fingerprint as configFingerprint, runWithoutCache } from "./result-cache.ts";
+import { transact, setGlobalOutboundAuthorizations, hostMatchesAuthorization, isLocalOrPrivateHost, resolvesToPrivateIp, TransportError, type OutboundAuthorization } from "./provider-transport.ts";
 import {
   OUTBOUND_AUTHORIZATIONS,
   buildProviderSnapshot,
@@ -48,21 +55,40 @@ import {
 import type { CustomProviderConfig, CustomSourceErrorCode, CustomSourceTestView, CustomProviderDraft } from "../shared/custom-provider-types.ts";
 
 import { SpecializedSourceRegistry } from "./sources/registry.ts";
-import { XiaohongshuSource } from "./sources/xiaohongshu.ts";
+import {
+  XiaohongshuSource,
+  extractNoteIdFromUrl,
+  getCachedNoteItem,
+} from "./sources/xiaohongshu.ts";
 import { XSource } from "./sources/x.ts";
 import { createNativeBrowserRuntime } from "./browser/index.ts";
-import { extractSearchHints } from "./search-hints.ts";
-import type { SourceFetchOutcome } from "./sources/types.ts";
+import { validatePlatformUrl } from "./browser/paths.ts";
+import { extractSearchHints, normalizeSearchSort } from "./search-hints.ts";
+import type { SourceItem } from "./sources/types.ts";
 import { publicPlatformQuery, searchPublicPlatform } from "./public-platforms.ts";
 import { SearchCache, searchCacheKey } from "./search-cache.ts";
 import { resolveEffectiveOptions } from "./provider-options.ts";
 import { searchGuidance } from "./search-guidance.ts";
 import { PUBLIC_PLATFORMS } from "../shared/search-policy.ts";
+import {
+  toRoutedFetchResponse,
+  executeRoutedFetchWithRecovery,
+  describeDegradation,
+  formatPlatformSnippet,
+  toRoutedSearchResponse,
+} from "./sources/routed-response.ts";
+
+import {
+  createFetchPage,
+  type FetchedPage,
+  type FetchPage,
+} from "./fetch-page.ts";
+import { registerWebRead } from "./read/tool.ts";
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = "dsh-web-tools";
 
-/** Services required by this plugin. */
+/** Services required by this plugin (`tools` is injected optionally so older DSH hosts without `dsh-tools` still mount search/fetch). */
 export const inject = ["webServer", "settings", "credentials", "web", "agents", "commands"];
 
 /**
@@ -77,49 +103,16 @@ const RELEASES_URL = "https://github.com/sdwhwzp/dsh-web-tools/releases";
 const VERSION_CACHE_MS = 6 * 60 * 60 * 1000;
 let versionCache: { fetchedAt: number; value: VersionCheckView } | null = null;
 
-export function toRoutedFetchResponse(url: string, outcome: SourceFetchOutcome) {
-  if (outcome.error) {
-    const error = new WebToolsWebError(
-      `platform fetch failed (${outcome.error.code}): ${outcome.error.message}`,
-    );
-    if (outcome.error.code === "aborted") error.code = "WEB_ABORTED";
-    throw error;
-  }
-
-  const item = outcome.item;
-  const rawContent = item?.text?.trim();
-  if (!item || !rawContent) {
-    throw new WebToolsWebError(`platform fetch returned empty content for ${url}`);
-  }
-
-  const sections: string[] = [];
-  if (item.title?.trim() && !rawContent.startsWith(item.title.trim())) {
-    sections.push(`# ${item.title.trim()}`);
-  }
-
-  const metadata: string[] = [];
-  const author = item.author?.handle || item.author?.name;
-  if (author) metadata.push(`Author: ${author}`);
-  if (item.publishedAt) metadata.push(`Published: ${item.publishedAt}`);
-  const engagement = [
-    typeof item.likes === "number" ? `likes ${item.likes}` : undefined,
-    typeof item.collects === "number" ? `collects ${item.collects}` : undefined,
-    typeof item.retweets === "number" ? `retweets ${item.retweets}` : undefined,
-    typeof item.replies === "number" ? `comments/replies ${item.replies}` : undefined,
-  ].filter(Boolean);
-  if (engagement.length > 0) metadata.push(`Engagement: ${engagement.join(", ")}`);
-  if (metadata.length > 0) sections.push(metadata.join("\n"));
-  sections.push(rawContent);
-  if (item.images?.length) sections.push(`Images: ${item.images.length} attached`);
-  const content = sections.join("\n\n");
-
-  return {
-    url,
-    statusCode: 200,
-    body: { kind: "text" as const, content },
-    truncated: false,
-  };
-}
+export {
+  toRoutedFetchResponse,
+  executeRoutedFetchWithRecovery,
+  describeDegradation,
+  formatPlatformSnippet,
+  toRoutedSearchResponse,
+  createFetchPage,
+  type FetchedPage,
+  type FetchPage,
+};
 
 /** Release lookup is best-effort: startup and settings must work offline. */
 async function checkVersion(): Promise<VersionCheckView> {
@@ -220,6 +213,11 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
     void configHandle.write({ braveQuotaCache: cache }).catch(() => {});
   });
 
+  /** Coalesced writer for the Keenable per-call usage ledger. */
+  const keenableUsagePersist = createQuotaPersistScheduler<KeenableUsageBucket>((cache) => {
+    void configHandle.write({ keenableUsageCache: cache }).catch(() => {});
+  });
+
   // ---- ctx.web search + fetch providers ----------------------------------
   const resolveRuntimeConfig = () => {
     const cfg = readConfig();
@@ -232,6 +230,7 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
       providerAttemptTimeoutMs: cfg.providerAttemptTimeoutMs,
       fallbackOrder: cfg.fallbackOrder,
       searchRoutingPolicy: cfg.searchRoutingPolicy,
+      retrievalStrategy: cfg.retrievalStrategy,
       providerBaseUrls: cfg.providerBaseUrls,
       enabledProviders: cfg.providerEnabled,
       providerOptions: Object.fromEntries(PROVIDER_LIST.map((meta) => [meta.name, resolveEffectiveOptions(meta.name, { ...cfg.providerOptions[meta.name as keyof typeof cfg.providerOptions] })])),
@@ -267,8 +266,9 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
     read: async (ref) => (ref ? ((await readCredential(ctx, ref)).value ?? "") : ""),
   };
 
-  /** The ambient proxy, if any (env var first, then the Windows system proxy). */
-  const currentProxyUrl = () => proxyFromEnv() ?? proxyFromSystem();
+  /** The ambient proxy, if any (env var first, then Windows system proxy), honoring NO_PROXY. */
+  const currentProxyUrl = (targetUrl: string) =>
+    shouldBypassProxy(targetUrl) ? undefined : (proxyFromEnv() ?? proxyFromSystem());
 
   /** All outbound requests for custom sources go through the guarded transport. */
   const secureTransport: TransportFn = (request) =>
@@ -307,9 +307,25 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
 
   const generalSearchProvider = createSearchProvider(resolveRuntimeConfig, resolveKeys, {
     record: (e) => stats.record({ ...e, at: Date.now() }),
+    summary: () => stats.summary(),
   }, undefined, poolStore, healthStore, resolveSnapshot);
 
-  const generalFetchProvider = createFetchProvider(resolveRuntimeConfig, resolveKeys, undefined, poolStore, healthStore, undefined, resolveSnapshot);
+  const rawFetchProvider = createFetchProvider(
+    resolveRuntimeConfig,
+    resolveKeys,
+    undefined,
+    poolStore,
+    healthStore,
+    undefined,
+    resolveSnapshot,
+    {
+      record: (e) => stats.record({ ...e, at: Date.now() }),
+    },
+  );
+
+  const cacheFingerprint = () =>
+    configFingerprint({ runtime: resolveRuntimeConfig(), config: readConfig() });
+  const generalFetchProvider = createCachedFetchProvider(rawFetchProvider, { fingerprint: cacheFingerprint });
 
   sourceRegistry.setFallbackProviders(generalSearchProvider, generalFetchProvider);
 
@@ -322,15 +338,20 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
   });
 
   const publicCache = new SearchCache();
+  // Wrap search provider with SpecializedSourceRouter for XHS / X transparent platform handling
+  const recentSocialSearches: Array<{
+    query: string;
+    time: number;
+    items: SourceItem[];
+  }> = [];
 
-  // Explicit public prefixes and authenticated browser platforms share the standard tool.
   const routedSearchProvider = {
     id: PROVIDER_ID,
     available: () => {
       const cfg = readConfig();
       return cfg.enabled && (Object.keys(PUBLIC_PLATFORMS).some((name) => cfg.platformEnabled[name] !== false) || generalSearchProvider.available());
     },
-    search: async (request: { query: string; maxResults?: number }, signal?: AbortSignal) => {
+    search: async (request: { query: string; maxResults?: number; sort?: string; sortBy?: string }, signal?: AbortSignal) => {
       const cfg = readConfig();
       if (!cfg.enabled) throw new WebToolsWebError("web search is disabled");
       signal?.throwIfAborted();
@@ -338,16 +359,19 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
       if (publicQuery) {
         if (cfg.platformEnabled[publicQuery.platform] === false) throw new WebToolsWebError(`Platform ${publicQuery.platform} is disabled`);
         const cacheKey = searchCacheKey({ publicQuery, request, cfg });
-        const cached = publicCache.get(cacheKey, cfg.cacheTtlSeconds);
+        const bypass = cacheIsBypassed();
+        const cached = bypass ? undefined : publicCache.get(cacheKey, cfg.cacheTtlSeconds);
         const outcome = cached ?? await runWithTimeout(
           (sig) => searchPublicPlatform(publicQuery.platform, publicQuery.query, Math.min(request.maxResults ?? 8, 50), sig, cfg.publicPlatformLanguage),
           cfg.providerAttemptTimeoutMs, signal,
         );
-        if (!cached) publicCache.set(cacheKey, outcome, cfg.cacheTtlSeconds, cfg.cacheMaxEntries);
+        if (!cached && !bypass) publicCache.set(cacheKey, outcome, cfg.cacheTtlSeconds, cfg.cacheMaxEntries);
         return { ...outcome, truncated: false, backend: publicQuery.platform, cached: !!cached };
       }
       const hints = extractSearchHints(request.query);
       if (!hints.platform) return generalSearchProvider.search(request, signal);
+      const sort = normalizeSearchSort(request.sort ?? request.sortBy);
+      if (sort) hints.sort = sort;
       sourceRegistry.setPlatformEnabled(cfg.platformEnabled);
       const outcome = await sourceRegistry.search(
         request.query,
@@ -357,15 +381,18 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
       if (outcome.error) {
         throw new Error(`[${outcome.error.code}] ${outcome.error.message}`);
       }
-      return {
-        sources: outcome.items.map((item) => ({
-          url: item.url,
-          title: item.title,
-          snippet: item.snippet,
-          publishedAt: item.publishedAt,
-        })),
-        truncated: false,
-      };
+      const socialItems = outcome.items?.filter((item) => item.platform !== "general");
+      if (socialItems?.length && !cacheIsBypassed()) {
+        recentSocialSearches.unshift({
+          query: request.query,
+          time: Date.now(),
+          items: socialItems,
+        });
+        if (recentSocialSearches.length > 20) {
+          recentSocialSearches.pop();
+        }
+      }
+      return toRoutedSearchResponse(outcome, { target: "dsh" });
     },
   };
   ctx.effect(() => ctx.web.registerSearchProvider(routedSearchProvider as never), "dsh-web-tools: search provider");
@@ -378,11 +405,104 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
       const cfg = readConfig();
       if (!cfg.enabled) throw new WebToolsWebError("web fetch is disabled");
       sourceRegistry.setPlatformEnabled(cfg.platformEnabled);
-      const outcome = await sourceRegistry.fetch(request.url, signal);
-      return toRoutedFetchResponse(request.url, outcome);
+      const isXhs = validatePlatformUrl(request.url, "xiaohongshu");
+      const allowRecovery = isXhs
+        ? cfg.platformEnabled.xiaohongshu !== false
+        : validatePlatformUrl(request.url, "x") && cfg.platformEnabled.x !== false;
+      return executeRoutedFetchWithRecovery(
+        request.url,
+        () => sourceRegistry.fetch(request.url, signal),
+        allowRecovery ? {
+          lookupCache: (url) => {
+            const noteId = isXhs ? extractNoteIdFromUrl(url) : null;
+            if (noteId) {
+              const item = getCachedNoteItem(noteId);
+              if (item) return item;
+            }
+            if (recentSocialSearches.length > 0) {
+              for (const entry of recentSocialSearches) {
+                const match = entry.items.find(
+                  (item) => item.url === url || (noteId && item.platform === "xiaohongshu" && item.id === noteId),
+                );
+                if (match) return match;
+              }
+            }
+            return undefined;
+          },
+          searchFallback: async (url) => {
+            const noteId = isXhs ? extractNoteIdFromUrl(url) : null;
+            if (!noteId) return undefined;
+            const res = await generalSearchProvider.search(
+              { query: `site:xiaohongshu.com ${noteId}`, maxResults: 1 },
+              signal,
+            );
+            const found = res.sources?.[0];
+            return found?.snippet || found?.title;
+          },
+        } : undefined,
+      );
     },
   };
   ctx.effect(() => ctx.web.registerFetchProvider(routedFetchProvider as never), "dsh-web-tools: fetch provider");
+
+  // Dynamically register/unregister `web_read` based on live settings (`enabled` & `webReadEnabled`),
+  // using optional `tools` injection so hosts without `dsh-tools` still mount `web_search`/`web_fetch`.
+  // Never read `ctx.tools` directly here: `"tools"` is intentionally omitted from static `inject`,
+  // so Cordis's Context proxy throws `cannot get property "tools" without inject` on direct access.
+  const fetchPageForRead = createFetchPage(routedFetchProvider);
+  let toolsTargetCtx: WebToolsContext | undefined;
+  let disposeWebRead: (() => void) | undefined;
+  let pluginDisposed = false;
+
+  const syncWebReadTool = () => {
+    const cfg = readConfig();
+    const shouldRegister = !pluginDisposed && cfg.enabled !== false && cfg.webReadEnabled !== false;
+    if (shouldRegister && toolsTargetCtx && !disposeWebRead) {
+      disposeWebRead = registerWebRead(toolsTargetCtx, fetchPageForRead);
+    } else if (!shouldRegister && disposeWebRead) {
+      try { disposeWebRead(); } catch {}
+      disposeWebRead = undefined;
+    }
+  };
+
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["tools"], (tctx: any) => {
+      toolsTargetCtx = tctx;
+      syncWebReadTool();
+      return () => {
+        if (toolsTargetCtx === tctx) {
+          toolsTargetCtx = undefined;
+        }
+        if (disposeWebRead) {
+          try { disposeWebRead(); } catch {}
+          disposeWebRead = undefined;
+        }
+      };
+    });
+  } else {
+    const fallbackTools = typeof ctx.get === "function"
+      ? (ctx.get("tools") as { register?: unknown } | undefined)
+      : (ctx as { tools?: { register?: unknown } }).tools;
+    if (fallbackTools?.register) {
+      toolsTargetCtx = ctx;
+      syncWebReadTool();
+    }
+  }
+
+  configHandle.onMounted(() => {
+    syncWebReadTool();
+  });
+
+  ctx.effect(
+    () => () => {
+      pluginDisposed = true;
+      if (disposeWebRead) {
+        try { disposeWebRead(); } catch {}
+        disposeWebRead = undefined;
+      }
+    },
+    "dsh-web-tools: web_read tool registration",
+  );
 
   // Specialized Sources: Register Xiaohongshu and Twitter/X with NativeBrowserRuntime
   const nativeRuntime = createNativeBrowserRuntime(() => readConfig().browserExecutable, undefined, undefined, readConfig);
@@ -443,13 +563,21 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
   async function testFullSearch(query: string) {
     const started = Date.now();
     try {
-      const result = await routedSearchProvider.search(
-        { query, maxResults: 5 },
-        undefined, // no caller signal for a manual card test
+      // Manual card test must measure the real chain, never a cached answer.
+      const result = await runWithoutCache(() =>
+        routedSearchProvider.search(
+          { query, maxResults: 5 },
+          undefined, // no caller signal for a manual card test
+        ),
       );
+      const hints = extractSearchHints(query);
       return {
         ok: true,
         backend: (result as unknown as { backend?: string }).backend,
+        fused: (result as unknown as { fused?: boolean }).fused === true,
+        degraded: (result as unknown as { degraded?: { code: string; message: string; platform?: string } }).degraded,
+        hints: { platform: hints.platform, cleanQuery: hints.cleanQuery },
+        diagnostics: (result as unknown as { diagnostics?: string[] }).diagnostics,
         latencyMs: Date.now() - started,
         resultCount: result.sources.length,
         results: result.sources.slice(0, 5).map((s: any) => ({ title: s.title ?? s.url, url: s.url, snippet: s.snippet ?? "" })),
@@ -561,6 +689,9 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
     for (const [key, snap] of Object.entries(braveCache)) {
       if (key && snap && typeof snap === "object") seedBraveQuota(key, snap as QuotaSnapshot);
     }
+    const keenableCache = (cfg.keenableUsageCache ?? {}) as Record<string, KeenableUsageBucket>;
+    seedKeenableUsageCache(keenableCache);
+    keenableUsagePersist.seed(keenableCache);
   });
   // Coalesced: a settings write costs ~2.5s on DSH 0.1.7 (profile patch +
   // Loader reconciliation under hmr.runExclusive), and Brave reports quota in
@@ -570,6 +701,69 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
   ctx.effect(
     () => () => braveQuotaPersist.dispose(),
     "dsh-web-tools: brave quota persistence",
+  );
+  // Keenable reports the charge of every call in the response body; the
+  // ledger that accumulates those numbers is display-only and persisted the
+  // same coalesced way as Brave's header snapshots.
+  setKeenableUsagePersist((apiKey, bucket) => keenableUsagePersist.record(apiKey, bucket));
+  ctx.effect(
+    () => () => keenableUsagePersist.dispose(),
+    "dsh-web-tools: keenable usage persistence",
+  );
+
+  // ---- Platform session keep-alive ----------------------------------------
+  // 小红书 `web_session` and X `auth_token` expire when the profile is idle for
+  // a long time, so a signed-in setup silently degrades to web results after a
+  // day. A low-frequency visit to each signed-in platform lets the site refresh
+  // its own cookies. Only platforms that currently report a usable session are
+  // touched, and `sessionKeepAliveHours = 0` disables the sweep entirely.
+  ctx.effect(
+    () => {
+      let disposed = false;
+      let timer: NodeJS.Timeout | undefined;
+
+      const sweep = async () => {
+        if (disposed) return;
+        const hours = readConfig().sessionKeepAliveHours ?? 8;
+        if (!Number.isFinite(hours) || hours <= 0) return;
+        try {
+          const statuses = await sourceRegistry.getPlatformStatuses();
+          for (const status of statuses) {
+            if (disposed) return;
+            if (!status.enabled || !status.sessionEstablished || !status.authenticated) continue;
+            const url = status.id === "xiaohongshu"
+              ? "https://www.xiaohongshu.com/explore"
+              : "https://x.com/home";
+            try {
+              const page = await nativeRuntime.openPage(status.id, url, undefined, "interactive");
+              await page.close();
+            } catch {
+              // A failed refresh must never disturb the runtime.
+            }
+          }
+        } catch {
+          // Status probing is best-effort.
+        }
+      };
+
+      const schedule = () => {
+        if (disposed) return;
+        const hours = readConfig().sessionKeepAliveHours ?? 8;
+        if (!Number.isFinite(hours) || hours <= 0) return;
+        timer = setTimeout(async () => {
+          await sweep();
+          schedule();
+        }, hours * 3600_000);
+        timer.unref?.();
+      };
+
+      schedule();
+      return () => {
+        disposed = true;
+        if (timer) clearTimeout(timer);
+      };
+    },
+    "dsh-web-tools: platform session keep-alive",
   );
 
   // ---- Search Mode (per-session "required web search" turn policy) ---------
@@ -641,6 +835,8 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
   function forgetSource(sourceId: string) {
     healthStore.deleteCooldown(sourceId);
     poolStore.forget(sourceId);
+    generalSearchProvider.clear();
+    generalFetchProvider.clear();
   }
 
   /** Remove every credential ref a deleted source owned. */
@@ -738,8 +934,7 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
 
       const isAlreadyAuthorized = existingAuths.some(
         (a) =>
-          (a.host.toLowerCase() === endpointUrl.hostname.toLowerCase() ||
-            (a.host.startsWith(".") && endpointUrl.hostname.toLowerCase().endsWith(a.host.toLowerCase()))) &&
+          hostMatchesAuthorization(endpointUrl.hostname, a) &&
           (a.port === undefined || a.port === endpointPort) &&
           (!isPrivateOrLoopback || a.allowPrivate) &&
           (!isHttp || a.allowHttp),
@@ -847,9 +1042,14 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
           // to the shared network gate immediately, so a just-saved intranet
           // gateway starts working without a plugin reload.
           syncGlobalOutboundAuthorizations();
+          syncWebReadTool();
         },
         readCredential: (ref) => readCredential(ctx, ref),
-        writeCredential: (ref, value) => writeCredential(ctx, ref, value),
+        writeCredential: async (ref, value) => {
+          await writeCredential(ctx, ref, value);
+          generalSearchProvider.clear();
+          generalFetchProvider.clear();
+        },
         testProviderSearch,
         testFullSearch,
         describeQuotas,
@@ -863,6 +1063,14 @@ export function apply(ctx: WebToolsContext, config?: unknown) {
         testSource,
         revokeSourceCredentials: (sourceId) => revokeSourceCredentials(sourceId),
         forgetSource: (sourceId) => forgetSource(sourceId),
+        getRecentSocialSearches: () => {
+          const cfg = readConfig();
+          if (!cfg.enabled) return [];
+          return recentSocialSearches.flatMap((search) => {
+            const items = search.items.filter((item) => cfg.platformEnabled[item.platform] !== false);
+            return items.length ? [{ ...search, items }] : [];
+          });
+        },
       }),
     "dsh-web-tools: /web-tools/api routes",
   );

@@ -49,10 +49,10 @@ test("the installed plugin routes free and public searches through its sole stan
   const agent = { id: "session-one", ctx: { effect, on: (name: string, fn: (...args: unknown[]) => unknown) => { scopedEvents.set(name, fn); return () => scopedEvents.delete(name); } }, steer() {}, cancel() {} };
   events.get("agent/created")!({ agent });
   const decision = await scopedEvents.get("agent/pre-step")!({ turn: 1, step: 1 }, async () => ({ kind: "enter", messages: [{ user: "query" }] })) as { messages: Array<{ source?: { kind: string; form: string; sections: Array<{ text: string }> } }> };
-  assert.equal(decision.messages.length, 2);
+  assert.equal(decision.messages.length, 3);
   assert.equal(decision.messages[0].source?.kind, "plugin:dsh-web-tools");
   assert.equal(decision.messages[0].source?.form, "snapshot");
-  assert.doesNotMatch(decision.messages[0].source!.sections[0].text, /github:/);
+  assert.doesNotMatch(decision.messages[1].source!.sections[0].text, /github:/);
   const later = await scopedEvents.get("agent/pre-step")!({ turn: 1, step: 2 }, async () => ({ kind: "enter", messages: [] })) as { messages: unknown[] };
   assert.deepEqual(later.messages, []);
   cfg.defaultProvider = "perplexity";

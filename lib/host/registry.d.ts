@@ -1,7 +1,9 @@
 import { type SearchRoutingPolicy } from "./routing-policy.ts";
+import { type RetrievalStrategy } from "../shared/api-types.ts";
 import { PoolEntry } from "./pool.ts";
-import type { SearchAccessMode, SearchAuthentication } from "../shared/search-policy.ts";
+import type { SearchOutcome } from "./providers/types.ts";
 import type { StoredProviderOptions } from "../shared/provider-options.ts";
+import type { SearchAccessMode, SearchAuthentication } from "../shared/search-policy.ts";
 import type { ProviderHealthStore } from "./provider-health.ts";
 import { fetchGenericWebPage } from "./generic-fetch.ts";
 import type { ProviderSnapshot } from "./custom-provider-registry.ts";
@@ -14,16 +16,55 @@ export interface WebSearchProviderLike {
     search(request: {
         query: string;
         maxResults?: number;
+        sort?: string;
+        sortBy?: string;
     }, signal?: AbortSignal): Promise<{
         content?: string;
         sources: Array<{
             url: string;
             title?: string;
             snippet?: string;
+            summary?: string;
             publishedAt?: string;
         }>;
         truncated: boolean;
+        /** Which provider(s) served the answer (`a+b` for a fused answer). */
+        backend?: string;
+        /** Per-provider attempt ledger (diagnostics / settings card). */
+        attempts?: Array<{
+            provider: string;
+            outcome: string;
+            latencyMs?: number;
+        }>;
+        /** True when the result merged two providers with RRF. */
+        fused?: boolean;
+        /** True when a completed result was read from the search cache. */
+        cached?: boolean;
+        /** Set when a platform query was served by a general web fallback. */
+        degraded?: {
+            code: string;
+            message: string;
+            platform?: string;
+        };
+        /** Channel diagnostics (why a platform fast path was skipped). */
+        diagnostics?: string[];
     }>;
+}
+export interface WebFetchResponse {
+    url: string;
+    statusCode: number;
+    body: {
+        kind: "html" | "text";
+        content: string;
+    };
+    truncated: boolean;
+    backend?: string;
+    metadata?: {
+        title?: string;
+        author?: string;
+        publishedAt?: string;
+        description?: string;
+    };
 }
 /** Structural mirror of the seam's WebFetchProvider contract. */
 export interface WebFetchProviderLike {
@@ -31,22 +72,7 @@ export interface WebFetchProviderLike {
     available(): boolean;
     fetch(request: {
         url: string;
-    }, signal?: AbortSignal): Promise<{
-        url: string;
-        statusCode: number;
-        body: {
-            kind: "html" | "text";
-            content: string;
-        };
-        truncated: boolean;
-        backend?: string;
-        metadata?: {
-            title?: string;
-            author?: string;
-            publishedAt?: string;
-            description?: string;
-        };
-    }>;
+    }, signal?: AbortSignal): Promise<WebFetchResponse>;
 }
 /** A classified failure the executor throws (WebError-compatible shape). */
 export declare class WebToolsWebError extends Error {
@@ -59,16 +85,20 @@ export declare class WebToolsWebError extends Error {
 }
 /** Runtime configuration resolved per search (snapshot per operation). */
 export interface WebToolsRuntimeConfig {
+    enabled: boolean;
+    defaultProvider: string;
     searchAccessMode?: SearchAccessMode;
     cacheTtlSeconds?: number;
     cacheMaxEntries?: number;
-    enabled: boolean;
-    defaultProvider: string;
     /** Per-attempt budget for ONE provider call (the DSH tool owns the overall timeout). */
     providerAttemptTimeoutMs: number;
     fallbackOrder: string[];
     /** Search routing policy — how the runtime picks the starting provider per query. */
     searchRoutingPolicy?: SearchRoutingPolicy;
+    /** Cross-provider retrieval strategy (single/hedged/fused). */
+    retrievalStrategy?: RetrievalStrategy;
+    /** Hedged mode only: delay before the second lane starts. Default 1200ms. */
+    hedgeDelayMs?: number;
     providerBaseUrls: Record<string, string>;
     enabledProviders: Record<string, boolean>;
     providerOptions?: StoredProviderOptions;
@@ -92,22 +122,15 @@ export declare function createPoolStore(resolveKeys: (providerName: string) => P
 export type PoolStore = ReturnType<typeof createPoolStore>;
 /** Structural subset of a provider adapter the executor needs (injectable). */
 export interface ProviderAdapterLike {
-    authentication?: SearchAuthentication;
     name: string;
+    authentication?: SearchAuthentication;
     needsBaseUrl: boolean;
     fetchCapable: boolean;
     search(query: string, maxResults: number | undefined, apiKey: string, baseUrl: string | undefined, contextOrSignal?: AbortSignal | {
         signal?: AbortSignal;
         options?: unknown;
         hints?: unknown;
-    }): Promise<{
-        sources: Array<{
-            url: string;
-            title?: string;
-            snippet?: string;
-            publishedAt?: string;
-        }>;
-    }>;
+    }): Promise<SearchOutcome>;
     fetch(url: string, apiKey: string, baseUrl: string | undefined, contextOrSignal?: AbortSignal | {
         signal?: AbortSignal;
         options?: unknown;
@@ -130,7 +153,12 @@ export declare function createSearchProvider(resolveConfig: () => WebToolsRuntim
         outcome: string;
         latencyMs: number;
     }) => void;
-}, adapterRegistry?: Record<string, ProviderAdapterLike>, poolStore?: PoolStore, healthStore?: ProviderHealthStore, resolveSnapshot?: () => ProviderSnapshot): WebSearchProviderLike;
+    summary?: () => {
+        byProvider: Record<string, import("./routing-policy.ts").ProviderMetrics>;
+    };
+}, adapterRegistry?: Record<string, ProviderAdapterLike>, poolStore?: PoolStore, healthStore?: ProviderHealthStore, resolveSnapshot?: () => ProviderSnapshot): WebSearchProviderLike & {
+    clear(): void;
+};
 /**
  * Build a `WebFetchProvider` for `ctx.web.registerFetchProvider`.
  * Routes fetch through configured native fetch providers (Tavily, Exa, Jina,
@@ -138,7 +166,22 @@ export declare function createSearchProvider(resolveConfig: () => WebToolsRuntim
  * back to the built-in generic HTTP fetcher (with SSRF guard + Defuddle Markdown
  * parsing) when native providers are unavailable, keyless, or fail.
  */
-export declare function createFetchProvider(resolveConfig: () => WebToolsRuntimeConfig, resolveKeys: (providerName: string) => Promise<string>, adapterRegistry?: Record<string, ProviderAdapterLike>, poolStore?: PoolStore, healthStore?: ProviderHealthStore, genericFetcher?: typeof fetchGenericWebPage, resolveSnapshot?: () => ProviderSnapshot): WebFetchProviderLike;
+export declare function createFetchProvider(resolveConfig: () => WebToolsRuntimeConfig, resolveKeys: (providerName: string) => Promise<string>, adapterRegistry?: Record<string, ProviderAdapterLike>, poolStore?: PoolStore, healthStore?: ProviderHealthStore, genericFetcher?: typeof fetchGenericWebPage, resolveSnapshot?: () => ProviderSnapshot, stats?: {
+    record: (entry: {
+        provider: string;
+        outcome: string;
+        latencyMs: number;
+    }) => void;
+}): WebFetchProviderLike;
+/**
+ * Best-effort page title from provider-extracted Markdown.
+ *
+ * Native extraction endpoints (Tavily/Exa/Firecrawl/Parallel/Jina) return a
+ * Markdown body with no metadata block. The first ATX heading is the only
+ * reliable signal; when there is none we return undefined rather than guessing
+ * a title from prose (a first paragraph makes a terrible title).
+ */
+export declare function inferTitleFromMarkdown(text: string): string | undefined;
 /**
  * Run a provider attempt with a real abort: the provider's fetch receives a
  * signal that fires on EITHER the caller's cancellation OR this attempt's

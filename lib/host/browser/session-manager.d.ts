@@ -1,5 +1,6 @@
 import { CdpClient } from "./cdp/client.ts";
 import { type BrowserSettings } from "./remote-login.ts";
+import type { RemoteLoginView } from "../../shared/remote-login.ts";
 import { type LiveSessionVerifier } from "./live-auth-verifier.ts";
 import { type SpawnedBrowserProcess } from "./process-manager.ts";
 import type { BrowserInfo, BrowserPlatform, BrowserRunMode, BrowserSessionStatus, CdpPageLease, NativeBrowserRuntime } from "./types.ts";
@@ -35,13 +36,24 @@ export declare class SessionManager implements NativeBrowserRuntime {
     login(platform: BrowserPlatform, signal?: AbortSignal): Promise<BrowserSessionStatus>;
     private runLogin;
     private prepareInteractiveLogin;
-    startRemoteLogin(platform: BrowserPlatform): Promise<import("../../shared/remote-login.ts").RemoteLoginView>;
+    startRemoteLogin(platform: BrowserPlatform): Promise<RemoteLoginView>;
     private remoteSession;
-    remoteLoginFrame(platform: BrowserPlatform, id: string): Promise<import("../../shared/remote-login.ts").RemoteLoginView>;
+    remoteLoginFrame(platform: BrowserPlatform, id: string): Promise<RemoteLoginView>;
     remoteLoginInput(platform: BrowserPlatform, id: string, input: unknown): Promise<void>;
     closeRemoteLogin(platform: BrowserPlatform, id: string): Promise<void>;
     openPage(platform: BrowserPlatform, url: string, signal?: AbortSignal, mode?: BrowserRunMode): Promise<CdpPageLease>;
     createPage(platform: BrowserPlatform, signal?: AbortSignal, mode?: BrowserRunMode): Promise<CdpPageLease>;
+    /**
+     * Close every existing page that belongs to the platform origin.
+     *
+     * Called right before we open our own tab, so a search always starts from a
+     * clean window: leftover tabs from a previous operation (or from Edge
+     * restoring a crashed session) are removed. Internal new-tab pages are left
+     * untouched — closing the last tab would terminate the browser.
+     */
+    private closePlatformPagesInternal;
+    /** Public wrapper: close platform tabs (optionally keeping one target). */
+    closePlatformPages(platform: BrowserPlatform, keepTargetId?: string, signal?: AbortSignal): Promise<void>;
     private retainLease;
     private releaseLease;
     private scheduleIdleTimer;

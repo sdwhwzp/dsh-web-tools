@@ -16,7 +16,7 @@ Harness 0.1.7+ 和 0.2 将搜索偏好持久化到插件 Loader 行，支持自�
 
 让 DeepSeek Harness 拥有直连全网与社媒平台的搜索与抓取能力。
 
-**15 大 Web Provider 原生能力适配 · SearchHints 语义编译 · 多源自动容灾 · 小红书 / Twitter X 平台检索**
+**16 个网页搜索来源 · 按问题阅读网页 · 小红书与 X 检索**
 
 <p align="center">
   <a href="https://github.com/A3Boy/dsh-web-tools/stargazers">
@@ -86,7 +86,7 @@ Harness 安装 `requestPrincipal` 服务后，`/web-tools/api` 通过该服务�
 
 当联网能力只依赖一个 Web Provider 时，额度耗尽、限流或服务异常都可能直接中断检索；而简单接入多个搜索 API，往往又只能使用它们共同支持的基础能力，没有真正发挥不同搜索源各自擅长的搜索模式、分类、时效、域名策略和正文提取能力。
 
-dsh-web-tools 将 15 个通用搜索 Provider、8 个公开平台来源，以及小红书、Twitter / X 接入 DSH 标准 `web_search` / `web_fetch`。
+dsh-web-tools 将 16 个通用搜索 Provider、8 个公开平台来源，以及小红书和 X 接入 DSH 的 `web_search` 和 `web_fetch`。
 
 在统一 DSH 工具接口的同时，dsh-web-tools 通过 SearchHints 归一化查询意图，再针对不同 Provider 分别编译为其支持的原生参数，尽可能使用各家的分类、时效、域名、地区、深度搜索与正文提取能力；同时通过多 API Key、Provider Fallback 和平台专用浏览器会话，提高整个联网链路的可用性。
 
@@ -127,7 +127,15 @@ dsh-web-tools 将 15 个通用搜索 Provider、8 个公开平台来源，以及
   <img src="https://raw.githubusercontent.com/A3Boy/dsh-web-tools/main/assets/searchOrderAndRouting.png" width="900" alt="dsh-web-tools 搜索策略与多源调度" />
 </p>
 
-## 15 大 Web Provider 原生能力深度适配
+## 按问题阅读与并行搜索
+
+`web_read` 按与 `focus` 问题的相关度返回网页片段和章节目录。后续可传入 `section` 和 `contentId` 读取指定章节并检查页面是否变化。提供 `tools` 服务的主机可在「连接测试与超时」中开关此工具。
+
+在「当前搜索策略」中，「单源」逐个尝试搜索源，「竞速」在延迟后启动第二个可用来源，「融合」并行查询两个来源并合并排名。并行请求在同一访问分组内发起，优先组耗尽后再尝试另一组。
+
+安装包还提供独立的 stdio MCP 服务。使用 `npm install -g ./dsh-web-tools-<version>.tgz` 安装构建产物，再运行 `dsh-web-tools-mcp --help` 查看搜索源环境变量和本地平台登录选项。
+
+## 搜索源原生能力
 
 统一的是 DSH 的工具接口和搜索语义，不统一的是各家 Provider 的能力。
 
@@ -299,6 +307,7 @@ dsh plugin --profile web remove dsh-web-tools
 | DuckDuckGo Lite | 支持 | — | 匿名 Lite 搜索，可独立回退 | 公开端点限额 |
 | AnySearch | 支持 | — | 匿名 JSON 搜索 | 公开端点限额 |
 | Keenable | 支持 | — | 匿名 MCP 或带 Key 的 REST 搜索 | 由端点或账号决定 |
+| Serper | 支持 | — | Google 搜索、新闻、日期和地区筛选 | 本地用量估算 |
 | Perplexity | 支持 | — | Sonar 回答与引用，可配置模型及输出 Token 数 | 账号计费 |
 | DeepSeek 官方 | 支持 | — | 带引用的托管联网搜索，使用独立搜索凭证 | 账号计费 |
 

@@ -103,6 +103,7 @@ export const REQUIRED_SEARCH_CORRECTION_TEXT =
  */
 export class SearchModeRuntime {
   private readonly modes = new Map<string, SearchMode>();
+  private readonly explicitModes = new Set<string>();
   private readonly turns = new Map<string, TurnState>();
   private readonly searchAvailable: () => boolean;
 
@@ -115,6 +116,17 @@ export class SearchModeRuntime {
   }
 
   setMode(sessionId: string, mode: SearchMode): void {
+    this.explicitModes.add(sessionId);
+    if (mode === "auto") this.modes.delete(sessionId);
+    else this.modes.set(sessionId, mode);
+  }
+
+  /**
+   * Seed the session's mode from durable session history when an agent is
+   * created/resumed, unless the user already set a mode explicitly in memory.
+   */
+  restoreModeIfUnset(sessionId: string, mode: SearchMode | undefined): void {
+    if (!mode || this.explicitModes.has(sessionId)) return;
     if (mode === "auto") this.modes.delete(sessionId);
     else this.modes.set(sessionId, mode);
   }
@@ -185,6 +197,7 @@ export class SearchModeRuntime {
   /** Drop every state for a disposed agent/session. */
   clear(sessionId: string): void {
     this.modes.delete(sessionId);
+    this.explicitModes.delete(sessionId);
     this.turns.delete(sessionId);
   }
 
@@ -227,7 +240,7 @@ export const SEARCH_DISABLED_TEXT =
   "Web search is switched OFF for this session. Do not call web_search or web_fetch; answer from the context you already have. If a question truly requires fresh web data, say what could not be verified.";
 
 /**
- * One-shot policy injected on step 1 of an `auto` turn.
+ * Policy injected on the first `auto` turn and when returning to `auto`.
  *
  * Auto used to inject NOTHING, and the observed result was that the model never
  * reached for the tools: DSH's own tool-web guidance only covers how to treat a
@@ -297,45 +310,84 @@ export function createSearchModeMessages(
 }
 
 /**
- * Decide which pre-step Search Mode message (if any) to inject for one step.
- * Pure and one-shot: ONLY step 1 injects — the research policy (required
- * turns), the optional-use criterion (auto turns), or the "switched off" notice
- * (off turns). Later steps inject NOTHING: the web tool result(s) are the
- * freshest context, and enforcement happens at the tool gate, not by
- * re-reminding the model every step.
- * @returns undefined (no injection) outside step 1 or without a turn state.
+ * Inspect effective session history (newest-first) and return the last active
+ * Search Mode policy visible to the model, or `undefined` if none is present
+ * (e.g. fresh session or removed by context compaction).
+ */
+export function deriveModeFromHistory(history: readonly unknown[]): SearchMode | undefined {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const message = history[i] as {
+      role?: string;
+      source?: { kind?: string; plugin?: string; form?: string; sections?: Array<{ name: string; text: string }> };
+      content?: Array<{ type: string; text?: string }>;
+    };
+    if (message?.role !== "user") continue;
+    const source = message.source;
+    if (source?.kind !== "plugin:dsh-web-tools" && !(source?.kind === "plugin" && source.plugin === "dsh-web-tools")) continue;
+    const section = source.form === "snapshot"
+      ? source.sections?.find((s) => s.name === "web-search-mode")
+      : undefined;
+    if (section) {
+      return section.text === SEARCH_AUTO_TEXT || section.text.startsWith("Web search is available but not required.")
+        ? "auto"
+        : "required";
+    }
+    // Off notices supersede older snapshots. Corrections and unrelated plugin
+    // messages do not alter the standing session mode.
+    if (source.form === "notice" && message.content?.some((c) => c.type === "text" && c.text === SEARCH_DISABLED_TEXT)) {
+      return "off";
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Decide which Search Mode message (if any) to inject before a model step:
+ *  - `required`: step 1 of every required turn (turn-scoped obligation).
+ *  - `off`: step 1 when entering `off` or after compaction removes the notice,
+ *    avoiding duplicate notices across consecutive `off` turns.
+ *  - `auto`: once while visible in effective model history (reused across turns
+ *    and session resume; restored if compaction removes it or after leaving
+ *    `required`/`off`).
  */
 export function searchModeStepMessage(
   state: TurnState | undefined,
   step: number,
   messages: SearchModeMessages,
+  history: readonly unknown[] = [],
 ): unknown | undefined {
   if (!state) return undefined;
-  if (step !== 1) return undefined;
-  if (state.disabled) return messages.disabled();
-  if (state.required) return messages.required();
-  return messages.auto();
+  if (state.required) return step === 1 ? messages.required() : undefined;
+  const visibleMode = deriveModeFromHistory(history);
+  if (state.disabled) {
+    return step === 1 && visibleMode !== "off" ? messages.disabled() : undefined;
+  }
+  return visibleMode === "auto" ? undefined : messages.auto();
 }
 
 /** An agent-scoped context that can subscribe to its own pre-step result. */
 interface AgentScopedCtx {
   on(event: string, listener: (...args: any[]) => unknown, options?: unknown): () => void;
   effect(fn: () => void | (() => void), label?: string): void;
-  /** Per-scope tool surface (may be absent on older hosts). */
+  /** Optional Cordis service lookup (`ctx.get("tools")`) that avoids un-injected proxy throws. */
+  get?(name: string): unknown;
+  /** Per-scope tool surface (may be absent on older hosts; only read on plain test mocks without `get`). */
   tools?: {
     restrict?(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void;
     guard?(guard: (execution: { name: string }) => string | undefined): () => void;
+    view?(scope?: unknown): { restrictableNames?: ReadonlySet<string> };
   };
 }
 
-/** The two model-facing web tools this plugin owns the policy for. */
-export const WEB_TOOL_NAMES: readonly string[] = ["web_search", "web_fetch"];
+/** The model-facing web tools this plugin owns the policy for. */
+export const WEB_TOOL_NAMES: readonly string[] = ["web_search", "web_fetch", "web_read"];
 
 /** Denial reason shown to the model when it calls a web tool while OFF. */
 export const WEB_DISABLED_DENIAL =
   "Web search is switched OFF for this session, so this tool call was denied. Answer from the existing context and state what could not be verified.";
 interface ScopedAgent {
   id: string;
+  session?: { deriveMessages?(): readonly unknown[] };
   ctx: AgentScopedCtx;
   steer(input: unknown): void;
   cancel(cause: unknown): void;
@@ -358,24 +410,72 @@ export function installSearchModeRuntime(
     // Register this agent's listeners inside its own scope so scope-filtered
     // dispatch reaches them; cleaning up when the agent scope unwinds.
     agent.ctx.effect(() => {
+      const readHistory = (): readonly unknown[] | undefined =>
+        typeof agent.session?.deriveMessages === "function" ? agent.session.deriveMessages() : undefined;
+
+      // Fallback tracker for older hosts where `session.deriveMessages()` is unavailable.
+      let fallbackLastMode: SearchMode | undefined;
+
+      // Resolve optional `tools` via `agent.ctx.get("tools")` on real Cordis contexts:
+      // `agent.ctx` inherits from SessionController, which does not inject `"tools"`,
+      // so direct `agent.ctx.tools` throws `cannot get property "tools" without inject`.
+      const resolveAgentTools = (): AgentScopedCtx["tools"] =>
+        typeof agent.ctx.get === "function"
+          ? (agent.ctx.get("tools") as AgentScopedCtx["tools"])
+          : agent.ctx.tools;
+
       // ---- layer 1: hide the web tools from this agent's tool list ---------
-      // Scoped, so other sessions keep their tools. Applied at turn start and
-      // lifted as soon as the mode leaves `off`.
+      // Scoped, so other sessions keep their tools. Applied on resume/turn
+      // start and lifted as soon as the mode leaves `off`.
       let liftRestriction: (() => void) | undefined;
+      let restrictedSignature = "";
       const syncRestriction = () => {
         const off = runtime.isOff(agent.id);
-        if (off && liftRestriction === undefined) {
-          liftRestriction = agent.ctx.tools?.restrict?.({ deny: [...WEB_TOOL_NAMES] });
-        } else if (!off && liftRestriction !== undefined) {
+        if (!off) {
+          if (liftRestriction !== undefined) {
+            liftRestriction();
+            liftRestriction = undefined;
+            restrictedSignature = "";
+          }
+          return;
+        }
+        const tools = resolveAgentTools();
+        if (typeof tools?.restrict !== "function") return;
+        const known = typeof tools.view === "function" ? tools.view(agent)?.restrictableNames : undefined;
+        const deny = known ? WEB_TOOL_NAMES.filter((name) => known.has(name)) : [...WEB_TOOL_NAMES];
+        const nextSignature = deny.join(",");
+        if (nextSignature === restrictedSignature && (liftRestriction !== undefined || deny.length === 0)) {
+          return;
+        }
+        if (liftRestriction !== undefined) {
           liftRestriction();
           liftRestriction = undefined;
+          restrictedSignature = "";
+        }
+        if (deny.length > 0) {
+          try {
+            liftRestriction = tools.restrict({ deny });
+            restrictedSignature = nextSignature;
+          } catch {
+            liftRestriction = undefined;
+            restrictedSignature = "";
+          }
         }
       };
+
+      // Restore the session's last committed mode across resume / host restart
+      // unless the user already changed this session's mode explicitly.
+      const initialHistory = readHistory();
+      if (initialHistory !== undefined) {
+        runtime.restoreModeIfUnset(agent.id, deriveModeFromHistory(initialHistory));
+        syncRestriction();
+      }
+
       // ---- layer 2: monotonic gate -----------------------------------------
       // Model inertia can still emit a call from history after a toggle; the
       // guard denies it before the body runs and cannot be re-allowed by a
       // later listener.
-      const stopGuard = agent.ctx.tools?.guard?.((execution) =>
+      const stopGuard = resolveAgentTools()?.guard?.((execution) =>
         runtime.isOff(agent.id) && WEB_TOOL_NAMES.includes(execution.name) ? WEB_DISABLED_DENIAL : undefined,
       );
 
@@ -387,15 +487,26 @@ export function installSearchModeRuntime(
           if (payload.signal?.aborted) return decision;
           const state = runtime.beginTurn(agent.id, payload.turn);
           syncRestriction();
-          const inject = searchModeStepMessage(state, payload.step, messages)
-            ?? (payload.step === 1 ? deps.guidance?.() : undefined);
-          if (!inject) return decision;
+          const history = readHistory();
+          let inject: unknown | undefined;
+          if (history !== undefined) {
+            inject = searchModeStepMessage(state, payload.step, messages, history);
+          } else if (payload.step === 1) {
+            const currentMode: SearchMode = state.disabled ? "off" : state.required ? "required" : "auto";
+            if (currentMode === "required" || fallbackLastMode !== currentMode) {
+              inject = searchModeStepMessage(state, 1, messages, []);
+              if (inject) fallbackLastMode = currentMode;
+            }
+          }
+          const guidance = payload.step === 1 && !state.disabled ? deps.guidance?.() : undefined;
+          const additions = [inject, guidance].filter((message) => message !== undefined);
+          if (!additions.length) return decision;
           const entered = decision as { kind: "enter"; messages: unknown[] };
           // Prepend so the Search Mode policy sits before the user's direct
           // message (the model's last user-role input remains the user query).
           return {
             kind: "enter",
-            messages: [inject, ...(entered.messages ?? [])],
+            messages: [...additions, ...(entered.messages ?? [])],
           };
         },
       );
@@ -406,7 +517,7 @@ export function installSearchModeRuntime(
           if (!exec.agent?.id) return;
           const succeeded = result?.isError === false;
           if (exec?.name === "web_search") runtime.markSearchResult(exec.agent.id, succeeded);
-          else if (exec?.name === "web_fetch") runtime.markFetchResult(exec.agent.id, succeeded);
+          else if (exec?.name === "web_fetch" || exec?.name === "web_read") runtime.markFetchResult(exec.agent.id, succeeded);
         },
       );
 
@@ -433,6 +544,7 @@ export function installSearchModeRuntime(
         if (liftRestriction !== undefined) {
           liftRestriction();
           liftRestriction = undefined;
+          restrictedSignature = "";
         }
         runtime.clear(agent.id);
       };

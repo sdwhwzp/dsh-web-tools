@@ -16,7 +16,7 @@ Harness 0.1.7+ and 0.2 persist search preferences on the plugin Loader row, incl
 
 Empower DeepSeek Harness with unified search and deep content extraction across the open web and social platforms.
 
-**Native-Capability Adaptation Across 15 Web Providers · SearchHints Semantic Compilation · Multi-Source Resilience · Xiaohongshu & Twitter / X Retrieval**
+**16 Web Search Providers · Focused Page Reading · Xiaohongshu and X Retrieval**
 
 <p align="center">
   <a href="https://github.com/A3Boy/dsh-web-tools/stargazers">
@@ -47,7 +47,7 @@ In **Settings → Web Search**, choose an access mode:
 | `free-first` | Anonymous attempts first, then configured API accounts | Existing native extraction and HTTP fallback |
 | `api-first` (default) | Configured API accounts first, then anonymous attempts | Existing native extraction and HTTP fallback |
 
-The selected mode groups the providers in your configured search order. Exa, Tavily, and Keenable each support anonymous and account attempts; account authentication failures and cooldowns are separate from anonymous failures. Bing, DuckDuckGo HTML, DuckDuckGo Lite, and AnySearch need no key. Perplexity Sonar and DeepSeek official web search require an account key. SearXNG uses only your explicit Base URL or instance list; configure JSON output and the timeout per instance. The overall provider-attempt timeout still limits the complete SearXNG attempt.
+The selected mode groups providers in your configured search order. Exa, Tavily, Keenable, and SearXNG support anonymous and account attempts with separate cooldowns. Bing, DuckDuckGo HTML, DuckDuckGo Lite, and AnySearch need no key. Serper, Perplexity Sonar, and DeepSeek official web search require a key. SearXNG uses explicitly configured instances with JSON output and a per-instance timeout within the overall attempt budget.
 
 Start with `free-first` and add Bing, DuckDuckGo Lite, Exa, Tavily, AnySearch, and Keenable to the order as needed. The new-install fallback order is Bing → DuckDuckGo HTML → DuckDuckGo Lite → AnySearch → Tavily → Keenable, with Exa as the preferred provider. The mode does not silently add sources to an existing saved order. The test button checks enabled general providers allowed by the selected mode; explicit platform queries can be checked with the search test below.
 
@@ -78,7 +78,7 @@ The Host needs Chrome/Chromium or Edge. Linux can use a private Xvfb display pro
 
 `/web-tools/api/remote-login/{start,frame,input,close}` applies the existing administrator and same-origin checks. Images and input are not logged; HTTP responses prohibit caching. The interface does not expose cookies, arbitrary scripts, URL navigation or raw debugging commands. Browser debugging listens on loopback only. A closed or expired control ID cannot operate a subsequent login.
 
-With a Harness `requestPrincipal` provider installed, `/web-tools/api` verifies every caller through that provider. Global provider settings, keys, quotas, search tests, and browser-login controls require an administrator. Ordinary accounts can read or change search mode only for sessions authorized by `principalAccess`; unavailable authentication or session authorization denies access. Standalone local installations retain the loopback and same-origin checks.
+With a Harness `requestPrincipal` provider installed, `/web-tools/api` verifies every caller through that provider. Global settings, keys, quotas, search tests, browser-login controls, and the Host's recent social posts and image proxy require an administrator. Ordinary accounts can read or change search mode for sessions authorized by `principalAccess`. Standalone installations apply loopback and same-origin checks.
 
 Provider keys and signed-in X/Xiaohongshu browser profiles belong to the shared Host. In a multi-account production profile, disable X and Xiaohongshu through `platformEnabled: { x: false, xiaohongshu: false }` unless those signed-in sources are explicitly intended for all accounts. Public-platform searches and anonymous web providers remain available. Record the complete existing dependency pins and Cordis patch rows before installing this bundle; its `web` and `tool-web` rows replace the corresponding configuration objects.
 
@@ -86,7 +86,7 @@ Provider keys and signed-in X/Xiaohongshu browser profiles belong to the shared 
 
 When web access depends on a single provider, exhausted quota, rate limits, or timeouts can interrupt retrieval. Wrapping multiple APIs with a naive proxy often flattens them to a lowest common denominator, failing to leverage each provider's specialized search modes, categories, freshness, domain rules, and extraction capabilities.
 
-dsh-web-tools connects 15 general search providers, eight public-platform sources, Xiaohongshu, and Twitter / X to DSH’s standard `web_search` / `web_fetch` interface.
+dsh-web-tools connects 16 general search providers, eight public-platform sources, Xiaohongshu, and X to DSH’s `web_search` and `web_fetch` tools.
 
 While keeping the tool interface unified, dsh-web-tools normalizes search intents through SearchHints and compiles queries into native provider-specific parameters. This leverages each engine's native categories, freshness filters, domain policies, regional targeting, and content extraction, while maximizing uptime through multi-key allocation, automated failover, and dedicated browser profiles.
 
@@ -94,11 +94,11 @@ While keeping the tool interface unified, dsh-web-tools normalizes search intent
 
 **Key Highlights**:
 
-- **Native-Capability Adaptation Across 15 Web Providers**: Keeps the standard `web_search` / `web_fetch` contracts while compiling unified search intent into provider-specific native parameters instead of reducing every backend to the same lowest-common-denominator feature set.
+- **Provider-specific search options** map date, domain, topic, and regional filters to each provider's API.
 - **SearchHints → Provider-Specific Parameter Compilation**: Normalizes technical, research, news, date, region, and domain constraints from queries, compiling them into provider-native parameters through deterministic code without additional LLM latency.
 - **Xiaohongshu & Twitter / X Platform Sources**: Both platforms support signed-in native search, detail extraction, and returned comments or replies through dedicated local browser profiles.
 - **Multi-Source Scheduling & Resilience**: Features multi-API-key pooling, 401 failover, 429 cooldown windows, configurable Ordered / Round-Robin / Random routing, and failover chains.
-- **Native DSH Tool Integration**: Plugs directly into standard `web_search` / `web_fetch` without requiring new tool declarations, and includes a session-level "Search Mode" toggle.
+- **Session search mode** controls `web_search`, `web_fetch`, and the optional `web_read` tool.
 
 ```text
                          DSH Agent
@@ -127,7 +127,15 @@ While keeping the tool interface unified, dsh-web-tools normalizes search intent
   <img src="https://raw.githubusercontent.com/A3Boy/dsh-web-tools/main/assets/searchOrderAndRouting.png" width="900" alt="dsh-web-tools search strategy and multi-provider routing" />
 </p>
 
-## Native-Capability Adaptation Across 15 Web Providers
+## Focused reading and concurrent search
+
+`web_read` returns passages ordered by relevance to a `focus` question, plus a section outline. Pass `section` and `contentId` on a follow-up call to read a specific section and detect page changes. Hosts with the `tools` service can toggle the tool under **Connection test & timeout**.
+
+Under **Current search strategy**, **Single** tries sources sequentially, **Hedged** starts a second eligible source after a delay, and **Fused** queries two sources in parallel and merges their rankings. Parallel attempts use the same access group. The other group is tried after the preferred group is exhausted.
+
+The package also includes a standalone stdio MCP server. Install from a built package with `npm install -g ./dsh-web-tools-<version>.tgz`, then run `dsh-web-tools-mcp --help` for the provider environment variables and local platform sign-in options.
+
+## Provider capabilities
 
 The tool interface and search semantics are unified for the DSH agent, but underlying provider capabilities are not.
 
@@ -190,10 +198,10 @@ Xiaohongshu native search waits for a visible, editable home-page field in eithe
 
 ## Custom Search Providers & Address Overrides (Issue #9)
 
-In addition to the 9 built-in search adapters and social platforms, dsh-web-tools natively supports **Custom Search Providers** and **Built-in Service Address Overrides**:
+Add custom JSON search providers or point a built-in adapter at a compatible service address.
 
 * **Built-in Base URL Overrides**:
-  * All 9 built-in search providers (Exa, Tavily, Firecrawl, Brave, You, Parallel, Jina, Keenable, SearXNG) support custom service addresses (e.g. self-hosted API gateways, reverse proxies).
+  * Exa, Tavily, Firecrawl, Brave, You, Parallel, Jina, Keenable, Serper, and SearXNG support custom service addresses.
   * Preserves path prefixes (such as `/v1`, `/v2`), prompts for confirmation on foreign destinations to protect API keys, and supports instant restoration to official defaults.
 * **Three Parallel Access Paths (Progressive Modal UX)**:
   * **Compatible Provider API**: Follows the standard Tavily POST JSON specification with zero manual mapping. Ideal for self-hosted proxies and compatible gateways.
@@ -299,6 +307,7 @@ Restart `dsh web` and navigate to `Settings` → `Web Search`.
 | DuckDuckGo Lite | Yes | — | Anonymous Lite search with independent fallback | Public endpoint limits |
 | AnySearch | Yes | — | Anonymous JSON search | Public endpoint limits |
 | Keenable | Yes | — | Anonymous MCP or keyed REST search | Endpoint/account-defined |
+| Serper | Yes | — | Google search, news, date, and region filters | Local usage estimate |
 | Perplexity | Yes | — | Sonar answers and citations; configurable model and output token budget | Account billing |
 | DeepSeek official | Yes | — | Hosted web search with citations; separate search credential | Account billing |
 

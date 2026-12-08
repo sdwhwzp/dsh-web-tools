@@ -12,6 +12,7 @@ import type { SearxngProviderOptions } from "../../shared/provider-options.ts";
 
 export const SEARXNG_META = {
   name: "searxng",
+  authentication: "optional",
   label: "SearXNG",
   description: "Self-hosted metasearch (JSON output)",
   credSuffix: "SEARXNG",
@@ -99,19 +100,21 @@ export const SearxngProvider: ProviderAdapter = {
     const instances = [...new Set([baseUrl, ...(options?.instances ?? [])].filter((url): url is string => !!url?.trim()))];
     if (instances.length === 0) throw providerError("config", "SearXNG requires an explicitly configured instance");
     let lastError: unknown;
+    let empty: SearchOutcome | undefined;
     for (const instance of instances) {
       signal?.throwIfAborted();
       const timeout = AbortSignal.timeout(options?.instanceTimeoutMs ?? 3000);
       const attemptSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
       try {
         const outcome = await searchInstance(instance, query, maxResults, apiKey, hints, attemptSignal);
-        if (outcome.sources.length) return outcome;
-        lastError = providerError("invalid-response", "SearXNG instance returned no usable results");
+        if (outcome.sources.length || outcome.content?.trim()) return outcome;
+        empty ??= outcome;
       } catch (error) {
         if (signal?.aborted) throw providerError("aborted", "SearXNG search was cancelled");
         lastError = timeout.aborted ? providerError("timeout", "SearXNG instance timed out") : error;
       }
     }
+    if (empty) return empty;
     throw lastError;
   },
 
@@ -127,5 +130,10 @@ async function searchInstance(instanceUrl: string, query: string, maxResults: nu
   const sources = normalizeSources(records(raw.results).map((result) => ({
     url: string(result.url), title: string(result.title), snippet: string(result.content),
   })), maxResults ?? 8);
-  return { sources, ...(typeof raw.answer === "string" && raw.answer ? { content: raw.answer } : {}) };
+  const content = string(raw.answer);
+  if (!sources.length && !content?.trim()
+    && Array.isArray(raw.unresponsive_engines) && raw.unresponsive_engines.length > 0) {
+    throw providerError("server", `SearXNG returned no usable results; ${raw.unresponsive_engines.length} upstream engine(s) reported errors`);
+  }
+  return { sources, ...(content ? { content } : {}) };
 }

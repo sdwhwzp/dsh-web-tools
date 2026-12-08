@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import {
   SearchModeRuntime,
+  installSearchModeRuntime,
   createSearchModeMessages,
   searchModeStepMessage,
   webResearchCompleted,
@@ -28,12 +29,86 @@ function runtime(available = true): SearchModeRuntime {
   return new SearchModeRuntime(() => available);
 }
 
+test("auto criterion is not appended on consecutive turns, but returns after a mode switch (#17)", async () => {
+  const r = runtime();
+  const history: unknown[] = [];
+  const listeners = new Map<string, (...args: any[]) => any>();
+  let cleanup: (() => void) | undefined;
+  const ctx: any = { on: (event: string, listener: (...args: any[]) => any) => {
+    listeners.set(event, listener);
+    return () => listeners.delete(event);
+  } };
+  const agent: any = { id: "s1", session: { deriveMessages: () => history }, ctx: { on: ctx.on, effect: (fn: () => () => void) => { cleanup = fn(); } } };
+  const messages = createSearchModeMessages((input) => ({ role: "user", ...(input as object) }));
+  const dispose = installSearchModeRuntime(ctx, { searchAvailable: () => true }, r, messages);
+  listeners.get("agent/created")!({ agent });
+  const step = async (turn: number, step = 1, kind = "enter", signal?: AbortSignal) => {
+    const result = await listeners.get("agent/pre-step")!({ turn, step, signal }, async () => ({ kind, messages: ["user query"] }));
+    if (kind === "enter" && !signal?.aborted) history.push(...result.messages);
+    return result;
+  };
+  const policy = (result: any) => result.messages.filter((m: any) => m !== "user query");
+  try {
+    assert.equal(policy(await step(1)).length, 1);
+    assert.equal(policy(await step(2)).length, 0, "unchanged auto mode must not append another criterion");
+    assert.equal(policy(await step(2, 2)).length, 0);
+    r.setMode("s1", "required");
+    assert.equal(policy(await step(3)).length, 1);
+    assert.equal(policy(await step(4)).length, 1, "required mode still applies to every turn");
+    r.setMode("s1", "auto");
+    assert.equal(policy(await step(5)).length, 1, "auto must override the previous required instruction");
+    assert.equal(policy(await step(6)).length, 0);
+    r.setMode("s1", "off");
+    assert.equal(policy(await step(7)).length, 1);
+    r.setMode("s1", "auto");
+    assert.equal((await step(8, 1, "reject")).kind, "reject");
+    assert.equal(policy(await step(8, 1, "enter", AbortSignal.abort())).length, 0);
+    assert.equal(policy(await step(8)).length, 1, "rejected/aborted steps must not consume the mode change");
+    assert.equal(policy(await step(9)).length, 0);
+    cleanup!();
+    listeners.get("agent/created")!({ agent });
+    assert.equal(policy(await step(10)).length, 0, "restoring an agent must reuse its visible session policy");
+    history.length = 0;
+    assert.equal(policy(await step(10, 2)).length, 1, "after compaction removes the policy, restore it even mid-turn");
+    assert.equal(policy(await step(11)).length, 0);
+  } finally {
+    cleanup?.();
+    dispose();
+  }
+});
+
 test("default mode is auto and does not mark a turn required", () => {
   const r = runtime();
   assert.equal(r.getMode("s1"), "auto");
   const turn = r.beginTurn("s1", 1);
   assert.equal(turn.required, false);
   assert.equal(turn.webSearchCompleted, false);
+});
+
+test("auto criterion follows real Session restore and surface compaction", async () => {
+  const { Session } = await import("@deepseek-ai/dsh-session");
+  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
+  const messages = createSearchModeMessages(createUserMessage as any);
+  const session = Session.create("auto-policy-lifecycle" as any);
+  const state = runtime().beginTurn("auto-policy-lifecycle", 1);
+  session.append("user/message", messages.auto() as any, { surfaceOp: "append" });
+  assert.equal(searchModeStepMessage(state, 1, messages, session.deriveMessages()), undefined);
+  const restored = Session.create(session.id, JSON.parse(JSON.stringify(session.snapshotEvents())));
+  assert.equal(searchModeStepMessage(state, 1, messages, restored.deriveMessages()), undefined);
+  const nodes = [...restored.surface.nodes];
+  restored.append("user/message", createUserMessage({
+    content: [{ type: "text", text: "Summary of the previous conversation" }],
+    source: { kind: "plugin", plugin: "compaction" },
+  }), {
+    surfaceOp: { op: "replace", startSeq: nodes[0], endSeq: nodes[nodes.length - 1] },
+    sourceEventSeqs: nodes,
+  });
+  assert.ok(restored.snapshotEvents().some((e) => e.type === "user/message" && JSON.stringify(e.data).includes(SEARCH_AUTO_TEXT)),
+    "the old policy remains in the durable log but is no longer model-visible");
+  const replacement: any = searchModeStepMessage(state, 2, messages, restored.deriveMessages());
+  assert.equal(replacement.content[0].text, SEARCH_AUTO_TEXT);
+  restored.append("user/message", replacement, { surfaceOp: "append" });
+  assert.equal(searchModeStepMessage(state, 3, messages, restored.deriveMessages()), undefined);
 });
 
 test("setMode(required) freezes the flag for the CURRENT turn only", () => {
@@ -365,8 +440,9 @@ test("auto turns get the optional-use criterion, never the requirement", () => {
   assert.ok(SEARCH_AUTO_TEXT.includes("not required"), "auto must not read as a requirement");
   assert.ok(SEARCH_AUTO_TEXT.includes("otherwise answer directly"), "the default must be stated");
 
-  // Later steps stay silent, and a missing turn state injects nothing.
-  assert.equal(searchModeStepMessage(turnState({ required: false, webSearchCompleted: true }), 2, messages), undefined);
+  // Later steps reuse the visible policy; missing state injects nothing.
+  assert.equal(searchModeStepMessage(turnState({ required: false, webSearchCompleted: true }), 2, messages,
+    [{ role: "user", ...(first as any).__built }]), undefined);
   assert.equal(searchModeStepMessage(undefined, 1, messages), undefined);
 });
 
@@ -419,20 +495,89 @@ test("agent/created listener registers the agent effect and returns undefined", 
   });
   const created = listeners.get("agent/created");
   assert.ok(created, "agent/created listener registered");
-
   let effects = 0;
   const agent = {
     id: "s-effect",
     steer() {},
     cancel() {},
     ctx: {
-      // Like Cordis, `effect` hands back a disposer; that disposer is exactly
-      // the value the buggy listener used to return.
-      effect(fn: () => void | (() => void)) { effects += 1; const undo = fn(); return () => undo?.(); },
+      effect(fn: () => void | (() => void)) {
+        effects += 1;
+        return fn();
+      },
       on() { return () => undefined; },
     },
   };
-  const result = created!({ agent });
+  const result = created({ agent });
   assert.equal(effects, 1, "per-agent listeners are installed through agent.ctx.effect");
   assert.equal(result, undefined, "a returned value would bail serial dispatch for later listeners");
+});
+
+test("off mode deduplicates consecutive turns, restores mode across session resume, and works without deriveMessages", async () => {
+  const r = runtime();
+  const history: unknown[] = [];
+  const listeners = new Map<string, (...args: any[]) => any>();
+  let cleanup: (() => void) | undefined;
+  let restrictedCount = 0;
+  const ctx: any = {
+    on: (event: string, listener: (...args: any[]) => any) => {
+      listeners.set(event, listener);
+      return () => listeners.delete(event);
+    },
+  };
+  const agent: any = {
+    id: "s-resume-off",
+    session: { deriveMessages: () => history },
+    ctx: {
+      on: ctx.on,
+      effect: (fn: () => () => void) => { cleanup = fn(); },
+      tools: {
+        restrict: () => {
+          restrictedCount++;
+          return () => { restrictedCount--; };
+        },
+      },
+    },
+  };
+  const messages = createSearchModeMessages((input) => ({ role: "user", ...(input as object) }));
+  const dispose = installSearchModeRuntime(ctx, { searchAvailable: () => true }, r, messages);
+  listeners.get("agent/created")!({ agent });
+
+  const step = async (turn: number, stepNum = 1) => {
+    const result = await listeners.get("agent/pre-step")!({ turn, step: stepNum }, async () => ({ kind: "enter", messages: ["q"] }));
+    history.push(...result.messages);
+    return result.messages.filter((m: any) => m !== "q");
+  };
+
+  try {
+    r.setMode("s-resume-off", "off");
+    assert.equal((await step(1)).length, 1, "first off turn injects notice");
+    assert.equal((await step(2)).length, 0, "consecutive off turn reuses visible notice");
+    assert.equal(restrictedCount, 1);
+
+    // Simulate host restart / agent disposal & resume:
+    cleanup!();
+    assert.equal(r.getMode("s-resume-off"), "auto", "disposed agent cleared in-memory mode");
+    listeners.get("agent/created")!({ agent });
+    assert.equal(r.getMode("s-resume-off"), "off", "resumed session restores off mode from history");
+    assert.equal(restrictedCount, 1, "resumed off session immediately restricts web tools");
+    assert.equal((await step(3)).length, 0, "resumed off session does not duplicate notice");
+
+    // Older host without session.deriveMessages: must not throw and must deduplicate auto/off
+    cleanup!();
+    const legacyAgent: any = {
+      id: "s-legacy",
+      ctx: { on: ctx.on, effect: (fn: () => () => void) => { cleanup = fn(); } },
+    };
+    listeners.get("agent/created")!({ agent: legacyAgent });
+    const legacyStep = async (turn: number) => {
+      const res = await listeners.get("agent/pre-step")!({ turn, step: 1 }, async () => ({ kind: "enter", messages: ["q"] }));
+      return res.messages.filter((m: any) => m !== "q");
+    };
+    assert.equal((await legacyStep(1)).length, 1, "legacy host injects initial auto criterion");
+    assert.equal((await legacyStep(2)).length, 0, "legacy host deduplicates consecutive auto turns");
+  } finally {
+    cleanup?.();
+    dispose();
+  }
 });

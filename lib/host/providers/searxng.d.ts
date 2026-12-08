@@ -8,6 +8,7 @@ import { type ProviderAdapter } from "./types.ts";
 import type { SearchHints } from "../search-hints.ts";
 export declare const SEARXNG_META: {
     readonly name: "searxng";
+    readonly authentication: "optional";
     readonly label: "SearXNG";
     readonly description: "Self-hosted metasearch (JSON output)";
     readonly credSuffix: "SEARXNG";

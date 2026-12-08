@@ -10,14 +10,27 @@
  */
 import { classifyFailure, fallbackChain } from "./fallback.ts";
 import { resolveSearchChain, type SearchRoutingPolicy, type SearchRoutingState } from "./routing-policy.ts";
-import { buildPool, markUnhealthy, markUsed, reserveKey, releaseKey, selectIndex, PoolEntry } from "./pool.ts";
+import { runHedgedSearch } from "./hedged-search.ts";
+import { isRetrievalStrategy, type RetrievalStrategy } from "../shared/api-types.ts";
+import {
+  buildPool,
+  markUnhealthy,
+  markUsed,
+  reserveKey,
+  releaseKey,
+  selectIndex,
+  PoolEntry,
+  isEntryUsable,
+} from "./pool.ts";
 import { PROVIDERS } from "./providers/index.ts";
-import { isKeylessSelfHosted, searchAuthentication, type ProviderError, type ProviderErrorCode } from "./providers/types.ts";
-import type { SearchAccessMode, SearchAuthentication } from "../shared/search-policy.ts";
-import { searchAttempts } from "./search-access.ts";
-import { SearchCache, searchCacheKey } from "./search-cache.ts";
-import { filterSourceDomains } from "./providers/free-search.ts";
+import type { ProviderError, ProviderErrorCode, SearchOutcome } from "./providers/types.ts";
+import { searchAuthentication } from "./providers/types.ts";
 import type { StoredProviderOptions } from "../shared/provider-options.ts";
+import type { SearchAccessMode, SearchAuthentication } from "../shared/search-policy.ts";
+import { searchAttempts, type SearchAttempt } from "./search-access.ts";
+import { SearchCache, searchCacheKey } from "./search-cache.ts";
+import { cacheIsBypassed } from "./result-cache.ts";
+import { filterSourceDomains } from "./providers/free-search.ts";
 import { extractSearchHints } from "./search-hints.ts";
 import type { ProviderHealthStore } from "./provider-health.ts";
 import { fetchGenericWebPage, GenericFetchError } from "./generic-fetch.ts";
@@ -30,30 +43,44 @@ export const PROVIDER_ID = "dsh-web-tools";
 export interface WebSearchProviderLike {
   id: string;
   available(): boolean;
-  search(request: { query: string; maxResults?: number }, signal?: AbortSignal): Promise<{
+  search(request: { query: string; maxResults?: number; sort?: string; sortBy?: string }, signal?: AbortSignal): Promise<{
     content?: string;
-    sources: Array<{ url: string; title?: string; snippet?: string; publishedAt?: string }>;
+    sources: Array<{ url: string; title?: string; snippet?: string; summary?: string; publishedAt?: string }>;
     truncated: boolean;
+    /** Which provider(s) served the answer (`a+b` for a fused answer). */
+    backend?: string;
+    /** Per-provider attempt ledger (diagnostics / settings card). */
+    attempts?: Array<{ provider: string; outcome: string; latencyMs?: number }>;
+    /** True when the result merged two providers with RRF. */
+    fused?: boolean;
+    /** True when a completed result was read from the search cache. */
+    cached?: boolean;
+    /** Set when a platform query was served by a general web fallback. */
+    degraded?: { code: string; message: string; platform?: string };
+    /** Channel diagnostics (why a platform fast path was skipped). */
+    diagnostics?: string[];
   }>;
+}
+
+export interface WebFetchResponse {
+  url: string;
+  statusCode: number;
+  body: { kind: "html" | "text"; content: string };
+  truncated: boolean;
+  backend?: string;
+  metadata?: {
+    title?: string;
+    author?: string;
+    publishedAt?: string;
+    description?: string;
+  };
 }
 
 /** Structural mirror of the seam's WebFetchProvider contract. */
 export interface WebFetchProviderLike {
   id: string;
   available(): boolean;
-  fetch(request: { url: string }, signal?: AbortSignal): Promise<{
-    url: string;
-    statusCode: number;
-    body: { kind: "html" | "text"; content: string };
-    truncated: boolean;
-    backend?: string;
-    metadata?: {
-      title?: string;
-      author?: string;
-      publishedAt?: string;
-      description?: string;
-    };
-  }>;
+  fetch(request: { url: string }, signal?: AbortSignal): Promise<WebFetchResponse>;
 }
 
 /** A classified failure the executor throws (WebError-compatible shape). */
@@ -64,19 +91,45 @@ export class WebToolsWebError extends Error {
 
 /** Runtime configuration resolved per search (snapshot per operation). */
 export interface WebToolsRuntimeConfig {
+  enabled: boolean;
+  defaultProvider: string;
   searchAccessMode?: SearchAccessMode;
   cacheTtlSeconds?: number;
   cacheMaxEntries?: number;
-  enabled: boolean;
-  defaultProvider: string;
   /** Per-attempt budget for ONE provider call (the DSH tool owns the overall timeout). */
   providerAttemptTimeoutMs: number;
   fallbackOrder: string[];
   /** Search routing policy — how the runtime picks the starting provider per query. */
   searchRoutingPolicy?: SearchRoutingPolicy;
+  /** Cross-provider retrieval strategy (single/hedged/fused). */
+  retrievalStrategy?: RetrievalStrategy;
+  /** Hedged mode only: delay before the second lane starts. Default 1200ms. */
+  hedgeDelayMs?: number;
   providerBaseUrls: Record<string, string>;
   enabledProviders: Record<string, boolean>;
   providerOptions?: StoredProviderOptions;
+}
+
+/** Known bot-wall / JS-challenge signatures indicating failed content extraction. */
+const BOT_WALL_PATTERNS = [
+  /please enable javascript/i,
+  /attention required! \| cloudflare/i,
+  /access denied/i,
+  /checking your browser before accessing/i,
+  /security check to access/i,
+  /enable cookies and reload the page/i,
+  /cloudflare ray id/i,
+];
+
+/**
+ * Gate content quality from native extractors. If content is an empty stub or
+ * bot challenge, treat as low-quality failure to allow fallback.
+ */
+function isLowQualityContent(text: string): boolean {
+  const trimmed = (text ?? "").trim();
+  if (trimmed.length === 0) return true;
+  if (trimmed.length < 1000 && BOT_WALL_PATTERNS.some((re) => re.test(trimmed))) return true;
+  return false;
 }
 
 /** Live per-provider key pools, keyed by provider name. */
@@ -114,6 +167,7 @@ export function createPoolStore(resolveKeys: (providerName: string) => Promise<s
         if (old) {
           e.uses = old.uses;
           e.healthy = old.healthy;
+          e.unhealthyAt = old.unhealthyAt;
         }
       }
     }
@@ -139,11 +193,11 @@ export type PoolStore = ReturnType<typeof createPoolStore>;
 
 /** Structural subset of a provider adapter the executor needs (injectable). */
 export interface ProviderAdapterLike {
-  authentication?: SearchAuthentication;
   name: string;
+  authentication?: SearchAuthentication;
   needsBaseUrl: boolean;
   fetchCapable: boolean;
-  search(query: string, maxResults: number | undefined, apiKey: string, baseUrl: string | undefined, contextOrSignal?: AbortSignal | { signal?: AbortSignal; options?: unknown; hints?: unknown }): Promise<{ sources: Array<{ url: string; title?: string; snippet?: string; publishedAt?: string }> }>;
+  search(query: string, maxResults: number | undefined, apiKey: string, baseUrl: string | undefined, contextOrSignal?: AbortSignal | { signal?: AbortSignal; options?: unknown; hints?: unknown }): Promise<SearchOutcome>;
   fetch(url: string, apiKey: string, baseUrl: string | undefined, contextOrSignal?: AbortSignal | { signal?: AbortSignal; options?: unknown; hints?: unknown }): Promise<{ text: string }>;
 }
 
@@ -160,15 +214,17 @@ export function createSearchProvider(
   resolveKeys: (providerName: string) => Promise<string>,
   stats: {
     record: (entry: { provider: string; outcome: string; latencyMs: number }) => void;
+    summary?: () => { byProvider: Record<string, import("./routing-policy.ts").ProviderMetrics> };
   },
   adapterRegistry: Record<string, ProviderAdapterLike> = PROVIDERS,
   poolStore?: PoolStore,
   healthStore?: ProviderHealthStore,
   resolveSnapshot?: () => ProviderSnapshot,
-): WebSearchProviderLike {
+): WebSearchProviderLike & { clear(): void } {
   const pools = poolStore ?? createPoolStore(resolveKeys);
   const routingState: SearchRoutingState = { nextRoundRobinIndex: 0 };
   const cache = new SearchCache();
+  let cacheGeneration = 0;
 
   /** Adapter for one source id, preferring the live snapshot. */
   const adapterFor = (sourceId: string, snapshot?: ProviderSnapshot): ProviderAdapterLike | undefined => {
@@ -176,15 +232,17 @@ export function createSearchProvider(
     return adapterRegistry[sourceId];
   };
 
-  /** Whether one source can run without a credential. */
-  const keylessOf = (sourceId: string, adapter: ProviderAdapterLike, snapshot?: ProviderSnapshot): boolean => {
+  const authenticationOf = (sourceId: string, adapter: ProviderAdapterLike, snapshot?: ProviderSnapshot): SearchAuthentication => {
     const entry = snapshot?.get(sourceId);
-    if (entry) return entry.keyless;
-    return isKeylessSelfHosted(adapter);
+    return entry && !entry.builtIn ? (entry.keyless ? "none" : "required") : searchAuthentication(adapter);
   };
 
   return {
     id: PROVIDER_ID,
+    clear() {
+      cacheGeneration += 1;
+      cache.clear();
+    },
 
     /**
      * "Web Search provider service available": the plugin is enabled AND the
@@ -202,22 +260,31 @@ export function createSearchProvider(
         defaultProvider: cfg.defaultProvider,
         fallbackOrder: cfg.fallbackOrder,
       });
+      const metrics = stats.summary?.().byProvider;
       const chain = resolveSearchChain(
         baseChain,
         cfg.searchRoutingPolicy ?? "ordered",
+        undefined,
+        Math.random,
+        metrics,
       );
       return chain.some((name) => {
         if (cfg.enabledProviders[name] === false) return false;
         const entry = snapshot?.get(name);
         if (entry?.config && entry.config.enabled === false) return false;
         const adapter = adapterFor(name, snapshot);
-        return adapter !== undefined && (cfg.searchAccessMode !== "free-only" || (entry && !entry.builtIn ? (entry.keyless ? "none" : "required") : searchAuthentication(adapter)) !== "required");
+        return adapter !== undefined
+          && (cfg.searchAccessMode !== "free-only" || authenticationOf(name, adapter, snapshot) !== "required");
       });
     },
 
     async search(request: { query: string; maxResults?: number }, signal?: AbortSignal) {
       const cfg = resolveConfig();
       if (!cfg.enabled) throw new WebToolsWebError("web search is disabled");
+      const generation = cacheGeneration;
+      const ttl = cfg.cacheTtlSeconds ?? 0;
+      const useCache = ttl > 0 && !cacheIsBypassed();
+      if (ttl <= 0 && !cacheIsBypassed()) cache.clear();
       // ONE snapshot for the whole request (see the doc comment above).
       const snapshot = resolveSnapshot?.();
       // maxResults is owned by the DSH tool layer (it always passes its own);
@@ -227,175 +294,293 @@ export function createSearchProvider(
         defaultProvider: cfg.defaultProvider,
         fallbackOrder: cfg.fallbackOrder,
       });
+      const metrics = stats.summary?.().byProvider;
       const chain = resolveSearchChain(
         baseChain,
         cfg.searchRoutingPolicy ?? "ordered",
         routingState,
+        Math.random,
+        metrics,
       );
 
-      const attempts: Array<{ provider: string; outcome: string; latencyMs?: number }> = [];
-      let lastError: ProviderError | undefined;
+      // A hand-edited profile can carry any string; treat an unknown value as
+      // the historical single-chain behavior instead of guessing a mode.
+      const strategy: RetrievalStrategy = isRetrievalStrategy(cfg.retrievalStrategy)
+        ? cfg.retrievalStrategy
+        : "single";
       const searchHints = extractSearchHints(request.query);
       const providerQuery = request.query.replace(/(?:^|\s)time:\d+(h|d|mo|y)\b/gi, () =>
         /(?:^|\s)after:/i.test(request.query) ? " " : ` after:${searchHints.freshness?.after ?? ""}`,
       ).trim();
-
-      const availableAdapters = Object.fromEntries(chain.flatMap(name => {
+      const skipped: NonNullable<Awaited<ReturnType<WebSearchProviderLike["search"]>>["attempts"]> = [];
+      const eligible = chain.flatMap((name) => {
+        if (cfg.enabledProviders[name] === false) return [];
+        if (snapshot?.get(name)?.config?.enabled === false) {
+          skipped.push({ provider: name, outcome: "skipped-disabled" });
+          return [];
+        }
         const adapter = adapterFor(name, snapshot);
-        if (!adapter) { attempts.push({ provider: name, outcome: "skipped-no-adapter" }); return []; }
-        const catalog = snapshot?.get(name);
-        const authentication = catalog && !catalog.builtIn ? (catalog.keyless ? "none" : "required") : searchAuthentication(adapter);
-        return [[name, { ...adapter, authentication }]];
-      }));
-      const scheduled = searchAttempts(chain.filter(name => availableAdapters[name] !== undefined), cfg.searchAccessMode ?? "api-first", availableAdapters);
-      for (const attempt of scheduled) {
-        const providerName = attempt.provider;
-        if (signal?.aborted) throw toWebError(providerErrorOf("aborted", "web search aborted by caller"));
-        if (cfg.enabledProviders[providerName] === false) continue;
-        const entryInfo: CatalogEntry | undefined = snapshot?.get(providerName);
-        if (entryInfo?.config && entryInfo.config.enabled === false) {
-          attempts.push({ provider: providerName, outcome: "skipped-disabled" });
-          continue;
-        }
-        const adapter = adapterFor(providerName, snapshot);
         if (!adapter) {
-          attempts.push({ provider: providerName, outcome: "skipped-no-adapter" });
-          continue;
+          skipped.push({ provider: name, outcome: "skipped-no-adapter" });
+          return [];
         }
-        if (adapter.needsBaseUrl && !cfg.providerBaseUrls[providerName]?.trim() && !(providerName === "searxng" && cfg.providerOptions?.searxng?.instances?.length)) {
-          attempts.push({ provider: providerName, outcome: "skipped-no-base-url" });
-          continue;
-        }
-        let entries = attempt.anonymous ? [new PoolEntry("", 0)] : await pools.poolOf(providerName);
-        const keyless = keylessOf(providerName, adapter, snapshot);
-        if (entries.length === 0 && keyless) {
-          // Keyless sources (self-hosted SearXNG, or a custom source with auth
-          // mode "none") execute with an empty key.
-          entries = [new PoolEntry("", 0)];
-        } else if (entries.length === 0) {
-          attempts.push({ provider: providerName, outcome: "skipped-no-keys" });
-          continue;
-        }
-        const healthId = attempt.anonymous ? `${providerName}:anonymous` : providerName;
+        return [{ ...adapter, name, authentication: authenticationOf(name, adapter, snapshot) }];
+      });
+      const scheduled = searchAttempts(
+        eligible.map((adapter) => adapter.name),
+        cfg.searchAccessMode ?? "api-first",
+        Object.fromEntries(eligible.map((adapter) => [adapter.name, adapter])),
+      );
 
-        // Auth-invalid keys stay unhealthy until the credential actually
-        // changes (refreshPool preserves healthy=false for persisted keys).
-        // If the whole pool is unusable, skip this provider — do NOT reset.
-        let usable = entries.filter((e) => e.healthy);
-        if (usable.length === 0) {
-          attempts.push({ provider: providerName, outcome: "skipped-no-healthy-keys" });
-          continue;
-        }
+      /** Run the provider chain in `lane` order; the first usable answer wins. */
+      const runChain = async (
+        lane: SearchAttempt[],
+        laneSignal?: AbortSignal,
+      ): Promise<{
+        content?: string;
+        sources: Array<{ url: string; title?: string; snippet?: string; summary?: string; publishedAt?: string }>;
+        truncated: boolean;
+        attempts: Array<{ provider: string; outcome: string; latencyMs?: number }>;
+        backend: string;
+        cached?: boolean;
+      }> => {
+        const attempts = [...skipped];
+        let lastError: ProviderError | undefined;
+        let candidateEmptyOutcome: {
+          content?: string;
+          sources: Array<{ url: string; title?: string; snippet?: string; summary?: string; publishedAt?: string }>;
+          backend: string;
+        } | null = null;
 
-        // Provider-level cooldown (Retry-After). The store uses its own clock
-        // (injectable for tests) — zero HTTP when cooling down.
-        if (healthStore?.isCoolingDown(healthId)) {
-          attempts.push({ provider: providerName, outcome: "skipped-cooldown" });
-          continue;
-        }
+        /**
+         * Record a FAILED attempt without blaming the provider for a
+         * cancellation. A hedged loser is aborted on purpose and a caller can
+         * cancel mid-flight; counting either as a provider fault would push a
+         * perfectly healthy source down the adaptive ranking for 24h.
+         */
+        const recordFailedAttempt = (provider: string, code: string, latencyMs: number) => {
+          if (code === "aborted") return;
+          stats.record({ provider, outcome: `failed:${code}`, latencyMs });
+        };
 
-        // Provider-internal key failover: on AUTH failures only, try the next
-        // healthy key in the SAME provider before falling back to another
-        // provider. Non-auth failures (429/5xx/network/timeout) do not rotate
-        // keys — they fall through to the next provider directly.
-        let providerLevelDecision: "next-provider" | "break" | "terminal" | null = null;
-        // Base URL from the request snapshot, so an override edit mid-request
-        // cannot make one attempt dial a different host than another.
-        const searchBaseUrl = entryInfo?.builtIn
-          ? entryInfo.endpoint?.effectiveBaseUrl
-          : cfg.providerBaseUrls[providerName];
-        while (usable.length > 0) {
-          const index = selectIndex(entries);
-          const entry = entries[index];
-          if (entry) reserveKey(entries, index);
-          const started = Date.now();
-          const providerOptions = cfg.providerOptions?.[providerName as keyof StoredProviderOptions];
-          const cacheKey = searchCacheKey({ providerName, key: entry?.key, request, config: cfg, source: entryInfo?.config, endpoint: searchBaseUrl, hints: searchHints });
-          try {
-            const cached = cache.get(cacheKey, cfg.cacheTtlSeconds ?? 0);
-            if (cached) {
-              attempts.push({ provider: providerName, outcome: "cached", latencyMs: 0 });
-              return { ...cached, truncated: false, attempts, backend: providerName, cached: true };
-            }
-            const outcome = await runWithTimeout(
-              (s) =>
-                adapter.search(providerQuery, maxResults, entry?.key ?? "", searchBaseUrl, {
-                  signal: s,
-                  options: providerOptions,
-                  hints: searchHints,
-                }),
-              cfg.providerAttemptTimeoutMs,
-              signal,
-            );
-            outcome.sources = filterSourceDomains(outcome.sources, searchHints);
-            if (!outcome.sources.length) {
-              throw providerErrorOf("invalid-response", `${providerName} returned no usable results`);
-            }
-            cache.set(cacheKey, outcome, cfg.cacheTtlSeconds ?? 0, cfg.cacheMaxEntries ?? 50);
-            if (entry) markUsed(entries, index);
-            const latencyMs = Date.now() - started;
-            attempts.push({ provider: providerName, outcome: "success", latencyMs });
-            stats.record({ provider: providerName, outcome: "success", latencyMs });
-            return {
-              ...outcome,
-              truncated: false,
-              attempts,
-              backend: providerName,
-            };
-          } catch (error) {
-            const err = toProviderError(error);
-            const latencyMs = Date.now() - started;
-            const decision = classifyFailure(err);
-            // Caller cancellation terminates the whole chain — never fall back.
-            if (decision === "terminal") {
-              providerLevelDecision = "terminal";
-              lastError = err;
-              attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-              stats.record({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-              break;
-            }
-            if (decision === "non-retryable") {
-              providerLevelDecision = "break";
-              lastError = err;
-              attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-              stats.record({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-              break;
-            }
-            // retryable:
-            if (err.code === "auth") {
-              // key indicted → mark unhealthy, try the next key in this pool
-              markUnhealthy(entries, index);
-              attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-              stats.record({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-              usable = entries.filter((e) => e.healthy);
-              continue;
-            }
-            // non-auth retryable (429/5xx/network/timeout) → next provider
-            lastError = err;
-            // Only rate-limit errors carry a server-requested cooldown.
-            if (err.code === "rate-limit" && typeof err.retryAfterMs === "number" && err.retryAfterMs > 0) {
-              healthStore?.cooldownFor(healthId, err.retryAfterMs, "rate-limit");
-            }
-            attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-            stats.record({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
-            providerLevelDecision = "next-provider";
-            break;
-          } finally {
-            if (entry) releaseKey(entries, index);
+        for (const attempt of lane) {
+          if (laneSignal?.aborted) throw toWebError(providerErrorOf("aborted", "web search aborted by caller"));
+          const providerName = attempt.provider;
+          const entryInfo: CatalogEntry | undefined = snapshot?.get(providerName);
+          const adapter = adapterFor(providerName, snapshot);
+          if (!adapter) continue;
+          if (adapter.needsBaseUrl && !cfg.providerBaseUrls[providerName]?.trim()
+            && !(providerName === "searxng" && cfg.providerOptions?.searxng?.instances?.length)) {
+            attempts.push({ provider: providerName, outcome: "skipped-no-base-url" });
+            continue;
           }
+          const entries = attempt.anonymous ? [new PoolEntry("", 0)] : await pools.poolOf(providerName);
+          if (entries.length === 0) {
+            attempts.push({ provider: providerName, outcome: "skipped-no-keys" });
+            continue;
+          }
+          const healthId = attempt.anonymous ? `${providerName}:anonymous` : providerName;
+
+          // Auth-invalid keys stay unhealthy until the credential actually
+          // changes (refreshPool preserves healthy=false for persisted keys).
+          // If the whole pool is unusable, skip this provider — do NOT reset.
+          let usable = entries.filter((e) => isEntryUsable(e));
+          if (usable.length === 0) {
+            attempts.push({ provider: providerName, outcome: "skipped-no-healthy-keys" });
+            continue;
+          }
+
+          // Provider-level cooldown (Retry-After). The store uses its own clock
+          // (injectable for tests) — zero HTTP when cooling down.
+          // Retry-After cooldown or open circuit breaker; a half-open breaker admits one probe.
+          const admission = healthStore?.admit(healthId);
+          if (admission?.state === "blocked") {
+            attempts.push({ provider: providerName, outcome: "skipped-cooldown" });
+            continue;
+          }
+
+          // Provider-internal key failover: on AUTH failures only, try the next
+          // healthy key in the SAME provider before falling back to another
+          // provider. Non-auth failures (429/5xx/network/timeout) do not rotate
+          // keys — they fall through to the next provider directly.
+          let providerLevelDecision: "next-provider" | "break" | "terminal" | null = null;
+          // Base URL from the request snapshot, so an override edit mid-request
+          // cannot make one attempt dial a different host than another.
+          const searchBaseUrl = providerName !== "searxng" && entryInfo?.builtIn
+            ? entryInfo.endpoint?.effectiveBaseUrl
+            : cfg.providerBaseUrls[providerName];
+          while (usable.length > 0) {
+            if (laneSignal?.aborted) {
+              if (admission?.state === "probe") healthStore?.releaseProbe(healthId, admission);
+              throw toWebError(providerErrorOf("aborted", "web search aborted by caller"));
+            }
+            const index = selectIndex(entries);
+            const entry = entries[index];
+            if (entry) reserveKey(entries, index);
+            const started = Date.now();
+            const providerOptions = cfg.providerOptions?.[providerName as keyof StoredProviderOptions];
+            const cacheKey = useCache ? searchCacheKey({
+              providerName, request, cfg, key: entry?.key, source: entryInfo?.config, endpoint: searchBaseUrl, searchHints,
+            }) : undefined;
+            try {
+              const cached = cacheKey ? cache.get(cacheKey, ttl) : undefined;
+              if (cached) {
+                if (admission?.state === "probe") healthStore?.releaseProbe(healthId, admission);
+                attempts.push({ provider: providerName, outcome: "cached", latencyMs: 0 });
+                return { ...cached, truncated: false, attempts, backend: providerName, cached: true };
+              }
+              const outcome = await runWithTimeout(
+                (s) =>
+                  adapter.search(providerQuery, maxResults, entry?.key ?? "", searchBaseUrl, {
+                    signal: s,
+                    options: providerOptions,
+                    hints: searchHints,
+                  }),
+                cfg.providerAttemptTimeoutMs,
+                laneSignal,
+              );
+              if (entry) markUsed(entries, index);
+              healthStore?.recordSuccess(healthId, admission);
+              const latencyMs = Date.now() - started;
+              outcome.sources = filterSourceDomains(outcome.sources, searchHints);
+
+              // Soft-fail on empty results: if 0 sources returned and there are more providers
+              // left in the fallback chain, remember this empty result and attempt the next provider.
+              if (outcome.sources.length === 0 && (!outcome.content?.trim() || searchHints.domains?.include?.length)) {
+                if (!candidateEmptyOutcome) {
+                  candidateEmptyOutcome = { sources: [], backend: providerName };
+                }
+                attempts.push({ provider: providerName, outcome: "empty", latencyMs });
+                stats.record({ provider: providerName, outcome: "empty", latencyMs });
+                providerLevelDecision = "next-provider";
+                break;
+              }
+
+              if (cacheKey && generation === cacheGeneration) cache.set(cacheKey, outcome, ttl, cfg.cacheMaxEntries ?? 50);
+              attempts.push({ provider: providerName, outcome: "success", latencyMs });
+              stats.record({ provider: providerName, outcome: "success", latencyMs });
+              return {
+                ...outcome,
+                truncated: false,
+                attempts,
+                backend: providerName,
+              };
+            } catch (error) {
+              const err = toProviderError(error);
+              const latencyMs = Date.now() - started;
+              const decision = classifyFailure(err);
+              // Caller cancellation terminates the whole chain — never fall back.
+              if (decision === "terminal") {
+                providerLevelDecision = "terminal";
+                lastError = err;
+                attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
+                recordFailedAttempt(providerName, err.code, latencyMs);
+                break;
+              }
+              if (decision === "non-retryable") {
+                providerLevelDecision = "break";
+                lastError = err;
+                attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
+                recordFailedAttempt(providerName, err.code, latencyMs);
+                break;
+              }
+              // retryable:
+              if (err.code === "auth") {
+                // key indicted → mark unhealthy, try the next key in this pool
+                markUnhealthy(entries, index);
+                lastError = err;
+                attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
+                recordFailedAttempt(providerName, err.code, latencyMs);
+                usable = entries.filter((e) => isEntryUsable(e));
+                continue;
+              }
+              // non-auth retryable (429/5xx/network/timeout) → next provider
+              lastError = err;
+              // Only timeout / server / network count toward the circuit breaker.
+              healthStore?.recordFailure(healthId, err.code, admission);
+              // Only rate-limit errors carry a server-requested cooldown.
+              if (err.code === "rate-limit" && typeof err.retryAfterMs === "number" && err.retryAfterMs > 0) {
+                healthStore?.cooldownFor(healthId, err.retryAfterMs, "rate-limit");
+              }
+              attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
+              recordFailedAttempt(providerName, err.code, latencyMs);
+              providerLevelDecision = "next-provider";
+              break;
+            } finally {
+              if (entry) releaseKey(entries, index);
+            }
+          }
+
+          // A half-open probe that reached no verdict (abort, bad request, all keys auth-failed) must not hold the slot.
+          if (admission?.state === "probe") healthStore?.releaseProbe(healthId, admission);
+          if (providerLevelDecision === "terminal") throw toWebError(lastError);
+          if (providerLevelDecision === "break") break;
+          // else fall through to the next provider in the chain
         }
 
-        if (providerLevelDecision === "terminal") throw toWebError(lastError);
-        if (providerLevelDecision === "break") break;
-        // else fall through to the next provider in the chain
-      }
+        if (candidateEmptyOutcome) {
+          return {
+            ...candidateEmptyOutcome,
+            truncated: false,
+            attempts,
+          };
+        }
 
-      const reason = lastError
-        ? `${lastError.code}: ${lastError.message}`
-        : "no usable provider";
-      const err = new WebToolsWebError(`web search failed after ${attempts.length} attempt(s): ${reason}`);
-      err.attempts = attempts;
-      throw err;
+        const reason = lastError
+          ? `${lastError.code}: ${lastError.message}`
+          : "no usable provider";
+        const err = new WebToolsWebError(`web search failed after ${attempts.length} attempt(s): ${reason}`);
+        err.attempts = attempts;
+        throw err;
+      };
+
+      // ---- retrieval orchestration ---------------------------------------
+      // "single" keeps the historical one-at-a-time chain. "hedged"/"fused"
+      // reuse that same executor through the lane function below, so key pools,
+      // health, cooldowns and stats behave identically in every mode.
+      if (strategy === "single") return runChain(scheduled, signal);
+
+      const multiSourceTimeoutMs =
+        Number.isFinite(cfg.providerAttemptTimeoutMs) && cfg.providerAttemptTimeoutMs > 0
+          ? Math.min(cfg.providerAttemptTimeoutMs * 2, 60_000)
+          : 15_000;
+
+      const runGroup = async (group: SearchAttempt[]) => {
+        if (group.length < 2) return runChain(group, signal);
+        try {
+          const multi = await runHedgedSearch(
+            [group[0].provider, group[1].provider],
+            (_provider, laneSignal, lane) => runChain([group[lane === "primary" ? 0 : 1]], laneSignal),
+            { mode: strategy, hedgeDelayMs: cfg.hedgeDelayMs, timeoutMs: multiSourceTimeoutMs, signal },
+          );
+          if (!multi.sources.length && !multi.content?.trim() && group.length > 2) {
+            return runChain(group.slice(2), signal);
+          }
+          return { ...multi, truncated: false, attempts: [...skipped, ...multi.attempts] };
+        } catch (error) {
+          if (!signal?.aborted && group.length > 2) return runChain(group.slice(2), signal);
+          throw error;
+        }
+      };
+
+      let empty: Awaited<ReturnType<typeof runGroup>> | undefined;
+      let failure: unknown;
+      const preferAnonymous = cfg.searchAccessMode !== undefined && cfg.searchAccessMode !== "api-first";
+      for (const anonymous of [preferAnonymous, !preferAnonymous]) {
+        const group = scheduled.filter((attempt) => attempt.anonymous === anonymous);
+        if (!group.length) continue;
+        try {
+          const result = await runGroup(group);
+          if (result.sources.length || result.content?.trim()) return result;
+          empty ??= result;
+        } catch (error) {
+          if (signal?.aborted) throw toWebError(providerErrorOf("aborted", "web search aborted by caller"));
+          failure = error;
+        }
+      }
+      if (empty) return empty;
+      if (failure !== undefined) throw failure;
+      return runChain([], signal);
     },
   };
 }
@@ -415,6 +600,9 @@ export function createFetchProvider(
   healthStore?: ProviderHealthStore,
   genericFetcher: typeof fetchGenericWebPage = fetchGenericWebPage,
   resolveSnapshot?: () => ProviderSnapshot,
+  stats?: {
+    record: (entry: { provider: string; outcome: string; latencyMs: number }) => void;
+  },
 ): WebFetchProviderLike {
   const pools = poolStore ?? createPoolStore(resolveKeys);
 
@@ -427,13 +615,12 @@ export function createFetchProvider(
     },
     async fetch(request: { url: string }, signal?: AbortSignal) {
       const cfg = resolveConfig();
-      if (!cfg.enabled) throw new WebToolsWebError("web fetch is disabled");
       const snapshot = resolveSnapshot?.();
       const chain = fallbackChain({
         defaultProvider: cfg.defaultProvider,
         fallbackOrder: cfg.fallbackOrder,
       });
-      const attempts: Array<{ provider: string; outcome: string }> = [];
+      const attempts: Array<{ provider: string; outcome: string; latencyMs?: number }> = [];
       let lastNativeError: ProviderError | undefined;
       void lastNativeError; // retained for debugging inspection if native chain fails
 
@@ -446,13 +633,14 @@ export function createFetchProvider(
         // Custom sources are search-only (fetchCapable=false), so they are
         // skipped here by construction and page fetching keeps using the
         // built-in generic fetcher below.
-        if (!adapter || !adapter.fetchCapable || cfg.searchAccessMode === "free-only") continue; // not a native fetch backend, skip
+        if (!adapter || !adapter.fetchCapable || cfg.searchAccessMode === "free-only") continue;
         const entries = await pools.poolOf(providerName);
         if (entries.length === 0) continue; // no credentials for this backend
-        const usable = entries.filter((e) => e.healthy);
+        const usable = entries.filter((e) => isEntryUsable(e));
         if (usable.length === 0) continue; // all keys auth-unhealthy, skip provider
-        // Provider cooldown (Retry-After): skip without HTTP call.
-        if (healthStore?.isCoolingDown(providerName)) continue;
+        // Retry-After cooldown or open circuit breaker: skip without HTTP call; half-open admits one probe.
+        const admission = healthStore?.admit(providerName);
+        if (admission?.state === "blocked") continue;
         const index = selectIndex(entries);
         const entry = entries[index];
         if (entry) reserveKey(entries, index);
@@ -461,6 +649,7 @@ export function createFetchProvider(
         // override applies to SEARCH only (see endpoints.ts), because a gateway
         // that proxies search may not proxy extraction.
         const fetchBaseUrl = cfg.providerBaseUrls[providerName];
+        const started = Date.now();
         try {
           const { text } = await runWithTimeout(
             (sig) =>
@@ -471,23 +660,43 @@ export function createFetchProvider(
             cfg.providerAttemptTimeoutMs,
             signal,
           );
+          const latencyMs = Date.now() - started;
+
+          // Gate content quality: empty stub or bot challenge falls back to next provider or generic fetch
+          if (isLowQualityContent(text)) {
+            const lowQualityErr = Object.assign(
+              new Error(`fetch returned low-quality content (${text.length} chars)`),
+              { code: "low-quality" as ProviderErrorCode },
+            );
+            throw lowQualityErr;
+          }
+
           if (entry) markUsed(entries, index);
-          attempts.push({ provider: providerName, outcome: "success" });
+          healthStore?.recordSuccess(providerName, admission);
+          attempts.push({ provider: providerName, outcome: "success", latencyMs });
+          stats?.record({ provider: providerName, outcome: "success", latencyMs });
           return {
             url: request.url,
             statusCode: 200,
             body: { kind: "text" as const, content: text },
             truncated: false,
             backend: providerName,
+            // Native extraction endpoints return Markdown without metadata, so
+            // consumers (e.g. the MCP web_fetch result) used to lose the page
+            // title on this path. Recover it from the first Markdown heading.
+            metadata: { title: inferTitleFromMarkdown(text) },
           };
         } catch (error) {
           const err = toProviderError(error);
+          const latencyMs = Date.now() - started;
           if (err.code === "auth") markUnhealthy(entries, index);
+          healthStore?.recordFailure(providerName, err.code, admission);
           if (err.code === "rate-limit" && typeof err.retryAfterMs === "number" && err.retryAfterMs > 0) {
             healthStore?.cooldownFor(providerName, err.retryAfterMs, "rate-limit");
           }
           lastNativeError = err;
-          attempts.push({ provider: providerName, outcome: `failed:${err.code}` });
+          attempts.push({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
+          stats?.record({ provider: providerName, outcome: `failed:${err.code}`, latencyMs });
           const decision = classifyFailure(err);
           // Caller cancellation or terminal URL/SSRF errors should abort immediately without fallback
           if (decision === "terminal") {
@@ -499,6 +708,8 @@ export function createFetchProvider(
           // retryable → try next fetch-capable provider in the chain
         } finally {
           if (entry) releaseKey(entries, index);
+          // A half-open probe that reached no verdict (abort, auth, bad request) must not hold the slot.
+          if (admission?.state === "probe") healthStore?.releaseProbe(providerName, admission);
         }
       }
 
@@ -511,12 +722,15 @@ export function createFetchProvider(
       }
 
       // 2. Fallback to built-in generic HTTP fetcher (Defuddle + linkedom)
+      const genericStarted = Date.now();
       try {
         const res = await genericFetcher(request.url, {
           signal,
           timeoutMs: cfg.providerAttemptTimeoutMs,
         });
-        attempts.push({ provider: "builtin-http", outcome: "success" });
+        const latencyMs = Date.now() - genericStarted;
+        attempts.push({ provider: "builtin-http", outcome: "success", latencyMs });
+        stats?.record({ provider: "builtin-http", outcome: "success", latencyMs });
         return {
           url: res.finalUrl,
           statusCode: res.statusCode,
@@ -531,8 +745,10 @@ export function createFetchProvider(
           },
         };
       } catch (genErr: unknown) {
+        const latencyMs = Date.now() - genericStarted;
         if (genErr instanceof GenericFetchError) {
-          attempts.push({ provider: "builtin-http", outcome: `failed:${genErr.code}` });
+          attempts.push({ provider: "builtin-http", outcome: `failed:${genErr.code}`, latencyMs });
+          stats?.record({ provider: "builtin-http", outcome: `failed:${genErr.code}`, latencyMs });
           const webErr = new WebToolsWebError(
             `web fetch failed: ${genErr.message}`,
           );
@@ -544,6 +760,8 @@ export function createFetchProvider(
         const fallbackErr = new WebToolsWebError(
           `web fetch failed: ${genErr instanceof Error ? genErr.message : String(genErr)}`,
         );
+        attempts.push({ provider: "builtin-http", outcome: "failed:error", latencyMs });
+        stats?.record({ provider: "builtin-http", outcome: "failed:error", latencyMs });
         fallbackErr.attempts = attempts;
         throw fallbackErr;
       }
@@ -551,9 +769,24 @@ export function createFetchProvider(
   };
 }
 
+/**
+ * Best-effort page title from provider-extracted Markdown.
+ *
+ * Native extraction endpoints (Tavily/Exa/Firecrawl/Parallel/Jina) return a
+ * Markdown body with no metadata block. The first ATX heading is the only
+ * reliable signal; when there is none we return undefined rather than guessing
+ * a title from prose (a first paragraph makes a terrible title).
+ */
+export function inferTitleFromMarkdown(text: string): string | undefined {
+  const head = text.slice(0, 2000);
+  const match = /^[ \t]{0,3}#{1,3}[ \t]+(.+?)[ \t]*$/m.exec(head);
+  if (!match) return undefined;
+  const title = match[1].replace(/[*_`]/g, "").replace(/\s+/g, " ").trim();
+  return title.length > 0 ? title.slice(0, 300) : undefined;
+}
+
 /** Convert any thrown value into a classified ProviderError. */
-function toProviderError(error: unknown): ProviderError {
-  if (typeof error === "object" && error !== null && "code" in error && typeof (error as ProviderError).code === "string") {
+function toProviderError(error: unknown): ProviderError {  if (typeof error === "object" && error !== null && "code" in error && typeof (error as ProviderError).code === "string") {
     return error as ProviderError;
   }
   const message = error instanceof Error ? error.message : String(error);
